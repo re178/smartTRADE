@@ -565,56 +565,103 @@
   </div>
 
   <!-- ============================================================ -->
-  <!-- SECTION: BOTS -->
+  <!-- SECTION: BOTS — [FEATURE-MANUAL-TRADE] Tabbed view -->
+  <!--   Tab 1: Bot Catalog (existing content, untouched)            -->
+  <!--   Tab 2: Manual Trade (new #manualTradeContainer)             -->
   <!-- ============================================================ -->
   <div id="section-bots" class="section-content" style="display:none;">
-    <div class="card mb-3">
-      <div class="card-header">
-        <span class="card-title"><i class="fas fa-robot"></i> Available Bots</span>
-        <button class="btn btn-sm btn-outline-primary" id="botsReload"><i class="fas fa-sync-alt"></i> Reload</button>
-      </div>
-      <div class="card-body" id="botListContainer">
-        <p class="text-muted">Loading bots...</p>
-      </div>
-    </div>
 
-    <div class="card mb-3" id="botStartForm" style="display:none;">
-      <div class="card-header">
-        <span class="card-title"><i class="fas fa-play"></i> Start <span id="botStartName">—</span></span>
-        <button class="btn btn-sm btn-outline-secondary" id="cancelBotStart">Cancel</button>
-      </div>
-      <div class="card-body">
-        <form id="botConfigForm">
-          <div class="row g-2" id="botConfigFields"></div>
-          <button type="submit" class="btn btn-success mt-3">
-            <i class="fas fa-play"></i> Start Bot
-          </button>
-        </form>
-      </div>
-    </div>
+    <!-- Sub-tabs -->
+    <ul class="nav nav-tabs mb-3" id="botSubTabs" role="tablist" style="border-bottom:1px solid #e9edf2;">
+      <li class="nav-item" role="presentation">
+        <button class="nav-link active" id="botTabCatalogBtn"
+                data-bs-toggle="tab" data-bs-target="#botTabCatalog" type="button"
+                role="tab" aria-controls="botTabCatalog" aria-selected="true">
+          <i class="fas fa-robot me-1"></i> Bot Catalog
+        </button>
+      </li>
+      <li class="nav-item" role="presentation">
+        <button class="nav-link" id="botTabManualBtn"
+                data-bs-toggle="tab" data-bs-target="#botTabManual" type="button"
+                role="tab" aria-controls="botTabManual" aria-selected="false">
+          <i class="fas fa-hand-pointer me-1"></i> Manual Trade
+        </button>
+      </li>
+    </ul>
 
-    <div class="card mb-3">
-      <div class="card-header">
-        <span class="card-title"><i class="fas fa-circle-play"></i> Running Bots</span>
-        <button class="btn btn-sm btn-outline-danger" id="stopAllBots">Stop All</button>
-      </div>
-      <div class="card-body" id="runningBotsContainer">
-        <p class="text-muted">No bots running.</p>
-      </div>
-    </div>
+    <div class="tab-content" id="botSubTabsContent">
 
-    <div class="card">
-      <div class="card-header">
-        <span class="card-title"><i class="fas fa-receipt"></i> Recent Runs</span>
-        <div class="d-flex gap-2">
-          <button class="btn btn-sm btn-outline-success" id="exportRunsBtn" title="Download all runs as CSV"><i class="fas fa-download"></i> Export</button>
-          <button class="btn btn-sm btn-outline-danger" id="clearRunsBtn" title="Delete all runs"><i class="fas fa-trash"></i> Clear</button>
+      <!-- ============================================================ -->
+      <!-- TAB 1: Bot Catalog (existing bot UI)                          -->
+      <!-- ============================================================ -->
+      <div class="tab-pane fade show active" id="botTabCatalog" role="tabpanel" aria-labelledby="botTabCatalogBtn">
+
+        <div class="card mb-3">
+          <div class="card-header">
+            <span class="card-title"><i class="fas fa-robot"></i> Available Bots</span>
+            <button class="btn btn-sm btn-outline-primary" id="botsReload"><i class="fas fa-sync-alt"></i> Reload</button>
+          </div>
+          <div class="card-body" id="botListContainer">
+            <p class="text-muted">Loading bots...</p>
+          </div>
         </div>
-      </div>
-      <div class="card-body p-0">
-        <div id="botRunsContainer" class="table-responsive"><p class="text-muted p-3">No runs yet.</p></div>
-      </div>
-    </div>
+
+        <div class="card mb-3" id="botStartForm" style="display:none;">
+          <div class="card-header">
+            <span class="card-title"><i class="fas fa-play"></i> Start <span id="botStartName">—</span></span>
+            <button class="btn btn-sm btn-outline-secondary" id="cancelBotStart">Cancel</button>
+          </div>
+          <div class="card-body">
+            <form id="botConfigForm">
+              <div class="row g-2" id="botConfigFields"></div>
+              <button type="submit" class="btn btn-success mt-3">
+                <i class="fas fa-play"></i> Start Bot
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card mb-3">
+          <div class="card-header">
+            <span class="card-title"><i class="fas fa-circle-play"></i> Running Bots</span>
+            <button class="btn btn-sm btn-outline-danger" id="stopAllBots">Stop All</button>
+          </div>
+          <div class="card-body" id="runningBotsContainer">
+            <p class="text-muted">No bots running.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title"><i class="fas fa-receipt"></i> Recent Runs</span>
+            <div class="d-flex gap-2">
+              <button class="btn btn-sm btn-outline-success" id="exportRunsBtn" title="Download all runs as CSV"><i class="fas fa-download"></i> Export</button>
+              <button class="btn btn-sm btn-outline-danger" id="clearRunsBtn" title="Delete all runs"><i class="fas fa-trash"></i> Clear</button>
+            </div>
+          </div>
+          <div class="card-body p-0">
+            <div id="botRunsContainer" class="table-responsive"><p class="text-muted p-3">No runs yet.</p></div>
+          </div>
+        </div>
+
+      </div><!-- /#botTabCatalog -->
+
+      <!-- ============================================================ -->
+      <!-- TAB 2: Manual Trade — [FEATURE-MANUAL-TRADE]                  -->
+      <!--   Mounted by js/manualTrade.js into #manualTradeContainer      -->
+      <!-- ============================================================ -->
+      <div class="tab-pane fade" id="botTabManual" role="tabpanel" aria-labelledby="botTabManualBtn">
+        <div id="manualTradeContainer">
+          <div class="card">
+            <div class="card-body text-center text-muted py-5">
+              <i class="fas fa-spinner fa-spin me-2"></i> Loading manual trader…
+            </div>
+          </div>
+        </div>
+      </div><!-- /#botTabManual -->
+
+    </div><!-- /.tab-content -->
+
   </div>
 
   <!-- ============================================================ -->
@@ -1015,6 +1062,7 @@
 <script src="js/tradingview.js"></script>
 <script src="js/chart-tools.js"></script>
 <script src="js/bots.js"></script>
+<script src="js/manualTrade.js"></script>   <!-- [FEATURE-MANUAL-TRADE] -->
 <script src="js/digits.js"></script>
 <script src="js/live.js"></script>
 <script src="js/analytics.js"></script>
@@ -1278,6 +1326,13 @@
       if (sec === 'edge' && window.loadEdgeStatus) {
         window.loadEdgeStatus();
         window.loadEdgeResults();
+      }
+
+      // [FEATURE-MANUAL-TRADE] On entering Bots, remount the manual trader
+      // if it hasn't been mounted yet (covers initial-load-to-bots path
+      // where #manualTradeContainer was in a hidden tab-pane at DOM ready).
+      if (sec === 'bots' && typeof window.manualTrade === 'object' && window.manualTrade.mount) {
+        setTimeout(() => { try { window.manualTrade.mount(); } catch (_) {} }, 50);
       }
     });
   });
