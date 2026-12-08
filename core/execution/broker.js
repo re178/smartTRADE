@@ -21,6 +21,14 @@
 // [FIX-ORPHAN] Periodic _sweepOrphanContracts adopts live contracts with no Trade doc.
 // [FIX-SWITCH] switchAccountType(newType) — demo ⇄ real. Guards on open positions,
 //           rolls back on failure, emits 'accountSwitched'.
+// [FIX-SYNTHETIC-TICKS] Deriv synthetic indices (R_10…R_100, 1HZ…, JD…, STPRNG…)
+//           deliver ticks with ONLY a `quote` field — no bid/ask. The previous
+//           `bid !== null && ask !== null` guard in _handlePublicMessage
+//           silently dropped every synthetic tick, so priceBuffer never fired
+//           'tick' for them → digitAnalyzer._onTick never ran → /api/digit had
+//           no data for R_* symbols → Digit Stream, manual trader, and digit-based
+//           bots were all blind on synthetics. The handler now falls back to
+//           `quote` when bid/ask are absent.
 
 const WebSocket = require('ws');
 const axios = require('axios');
@@ -688,16 +696,52 @@ class DerivBroker extends EventEmitter {
         else { this.metrics.requestsSent++; p.resolve(msg); }
         handled = true;
       }
+      // ─────────────────────────────────────────────────────────────
+      // [FIX-SYNTHETIC-TICKS] Handle FX (bid/ask) AND synthetics (quote).
+      //
+      // Deriv FX pairs deliver `tick.bid` + `tick.ask`.
+      // Deriv synthetic indices (R_10…R_100, 1HZ…, JD…, STPRNG…) deliver
+      // ONLY `tick.quote`. The original guard `bid !== null && ask !== null`
+      // silently dropped every synthetic tick, so priceBuffer never emitted
+      // 'tick' for them → digitAnalyzer._onTick never fired → /api/digit
+      // had no data for R_* symbols → manual trader and digit stream were
+      // blank on synthetics. This block accepts both shapes.
+      //
+      //   FX         → bid + ask from tick, mid = (bid + ask) / 2
+      //   Synthetics → quote used for both bid and ask, mid = quote
+      //
+      // Everything downstream (priceBuffer, Price.upsertPrice, 'tick'
+      // event, StreamingManager.handleTick) receives a uniform
+      // { symbol, bid, ask, mid, time } payload — no further changes
+      // needed anywhere.
+      // ─────────────────────────────────────────────────────────────
       if (msg.msg_type === 'tick' && msg.tick) {
         const tick = msg.tick;
-        const bid = tick.bid ? parseFloat(tick.bid) : null;
-        const ask = tick.ask ? parseFloat(tick.ask) : null;
+        const bid = tick.bid != null ? parseFloat(tick.bid) : null;
+        const ask = tick.ask != null ? parseFloat(tick.ask) : null;
+        const quote = tick.quote != null ? parseFloat(tick.quote) : null;
         const time = tick.epoch ? tick.epoch * 1000 : Date.now();
-        if (bid !== null && ask !== null) {
-          priceBuffer.update(tick.symbol, bid, ask, time);
-          Price.upsertPrice(tick.symbol, bid, ask, time, 'deriv').catch(() => {});
-          const mid = (bid + ask) / 2;
-          this.emit('tick', { symbol: tick.symbol, bid, ask, mid, time });
+
+        let pbBid = null;
+        let pbAsk = null;
+        let mid = null;
+
+        if (bid != null && ask != null && Number.isFinite(bid) && Number.isFinite(ask)) {
+          // FX path
+          pbBid = bid;
+          pbAsk = ask;
+          mid = (bid + ask) / 2;
+        } else if (quote != null && Number.isFinite(quote) && quote > 0) {
+          // Synthetics path — no bid/ask, use quote for both
+          pbBid = quote;
+          pbAsk = quote;
+          mid = quote;
+        }
+
+        if (mid != null) {
+          priceBuffer.update(tick.symbol, pbBid, pbAsk, time);
+          Price.upsertPrice(tick.symbol, pbBid, pbAsk, time, 'deriv').catch(() => {});
+          this.emit('tick', { symbol: tick.symbol, bid: pbBid, ask: pbAsk, mid, time });
         }
         this.streaming.handleTick(tick);
         handled = true;
@@ -1337,7 +1381,7 @@ class DerivBroker extends EventEmitter {
       logger.warn(`[DerivBroker] Trade persist failed for ${key}: ${err.message}`);
     }
   }
- 
+
   async _loadSymbolsWithTimeout() {
     let timer = null;
     const timeoutPromise = new Promise((_resolve, reject) => {
@@ -1949,23 +1993,6 @@ class DerivBroker extends EventEmitter {
     return Math.round(delay * (0.8 + 0.4 * Math.random()));
   }
 
-  /**
-   * [FIX-SWITCH] Switch between demo and real accounts.
-   *
-   * Deriv does not allow hot-swapping between demo and real accounts on
-   * the same WebSocket connection. Each account type requires its own
-   * OTP-backed authenticated WebSocket. This method orchestrates the full
-   * teardown/rebuild cycle and rolls back to the previous account on any
-   * failure.
-   *
-   * Public WS (market data) is account-agnostic and stays connected —
-   * only the auth WS and account-scoped state are torn down.
-   *
-   * @param {string} newType - 'demo' | 'real'
-   * @returns {Promise<{changed:boolean, accountType:string, previousAccountType:string, account:Object}>}
-   * @throws {Error} code='OPEN_POSITIONS' if positions exist on current account
-   * @throws {Error} code='SWITCH_FAILED'  if the switch or rollback path fails
-   */
   async switchAccountType(newType) {
     if (newType !== 'demo' && newType !== 'real') {
       throw new Error(`Invalid account type "${newType}". Must be "demo" or "real".`);
@@ -1982,7 +2009,6 @@ class DerivBroker extends EventEmitter {
       };
     }
 
-    // Guard: refuse if any open positions on current account
     let positions = [];
     try { positions = await this.getOpenTrades(); }
     catch (_) { positions = []; }
@@ -1999,7 +2025,6 @@ class DerivBroker extends EventEmitter {
       throw err;
     }
 
-    // Save for rollback
     const previousAccountId = this.config.accountId;
     const previousAccount = this._account;
 
@@ -2023,11 +2048,9 @@ class DerivBroker extends EventEmitter {
     };
 
     try {
-      // Update config; null accountId forces _resolveAccountId to pick by type
       this.config.accountType = newType;
       this.config.accountId = null;
 
-      // Tear down + rebuild auth connection
       this._closeAuthSocket();
       clearAccountState();
 
@@ -2041,7 +2064,6 @@ class DerivBroker extends EventEmitter {
         `(balance=${account.balance} ${account.currency || 'USD'})`
       );
 
-      // Refresh portfolio for new account
       if (this._portfolioCache) this._portfolioCache.at = 0;
       try { await this.getOpenTrades(); } catch (_) {}
 
@@ -2065,7 +2087,6 @@ class DerivBroker extends EventEmitter {
         `Rolling back to ${previousType}.`
       );
 
-      // Rollback
       try {
         this.config.accountType = previousType;
         this.config.accountId = previousAccountId;
@@ -2123,4 +2144,4 @@ const brokerInstance = new DerivBroker({
 });
 
 module.exports = brokerInstance;
-module.exports.DerivBroker = DerivBroker; 
+module.exports.DerivBroker = DerivBroker;
