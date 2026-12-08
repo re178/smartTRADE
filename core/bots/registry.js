@@ -1,5 +1,5 @@
 // core/bots/registry.js
-// 21 bots. Multi-signal, adaptive, risk-enforced.
+// 22 bots. Multi-signal, adaptive, risk-enforced.
 //
 // [FIX-BINARY-IMPROVED-MATH] Five synthetic_binary CALL/PUT bots use the
 //   analyzer's corrected measurements.
@@ -25,6 +25,21 @@
 //   checkbox (default true). When true, the M5 regime gate runs as
 //   before. When false, the M5 regime gate is skipped — the 20-tick
 //   range filter still runs.
+//
+// [FEATURE-RECOVERY] Threshold Switch Recovery added as a first-class
+//   subsystem, applied via RECOVERY_DEFAULTS to every synthetic_digit
+//   and synthetic_binary bot. Off by default. When on:
+//     • After N consecutive losses (recoveryLossesThreshold), the bot
+//       switches to a recovery barrier + side + stake for a fixed
+//       number of trades (recoveryTrades), then resets to base.
+//     • threshold_switch_recovery is the reference implementation.
+//       Its evaluate() reads ctx.recovery (populated by runner.js).
+//     • For other synthetic bots, only the STAKE override applies
+//       (their evaluate() does not read recovery side/barrier).
+//
+// [FEATURE-THRESHOLD-SWITCH-BOT] threshold_switch_recovery — direct port
+//   of the RTS DBot: fixed-barrier OVER/UNDER with one-shot recovery
+//   flip after 2 losses. Ticks=1, TP=$5, SL=$5 by default.
 
 'use strict';
 
@@ -1189,6 +1204,67 @@ const BOTS = {
       return enterAccumulator(growthRate, config, reason);
     },
   },
+
+  // ── Threshold Switch Recovery (1) — NEW, ported from RTS DBot ──
+  //
+  // Reference implementation of the recovery pattern. Fixed barrier + side,
+  // bets every cycle. After `recoveryLossesThreshold` consecutive losses,
+  // switches to `recoveryBarrier` / `recoverySide` / `recoveryStake` for
+  // exactly `recoveryTrades` trades, then resets to base.
+  //
+  // The recovery STATE MACHINE lives in runner.js (ctx.recovery), not here.
+  // This evaluate() just reads ctx.recovery and produces the correct
+  // ENTER signal for whatever phase we're in.
+  threshold_switch_recovery: {
+    id: 'threshold_switch_recovery', name: 'Threshold Switch Recovery',
+    description: 'Fixed-barrier OVER/UNDER with one-shot recovery flip after N losses. Ported from the RTS DBot. Base defaults: OVER 6 @ $1; recovery: UNDER 4 @ $4 after 2 losses. Ticks=1, TP=$5, SL=$5.',
+    assetClass: 'synthetic_digit', contractClass: 'digit',
+    baseRate: 0.40,
+    defaultConfig: {
+      // ── Base trade ──
+      symbol: '1HZ100V', stake: 1, durationTicks: 1,
+      barrier: 6, side: 'OVER',
+
+      // ── Recovery (Threshold Switch) — ON by default for this bot ──
+      recoveryEnabled: true,
+      recoveryLossesThreshold: 2,
+      recoveryStake: 4,
+      recoveryBarrier: 4,
+      recoverySide: 'UNDER',
+      recoveryTrades: 1,
+
+      // ── Session risk (TP / SL in dollars) ──
+      botTakeProfit: 5, botStopLoss: 5,
+      maxStake: 50, trailingDrawdownPct: 0, stopAfterLosses: 0,
+
+      // ── Other subsystems OFF ──
+      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
+      shadowWinsRequired: 0, shadowObservational: false, shadowStake: 0.35,
+      compoundEnabled: false,
+    },
+    evaluate(ctx) {
+      const { config: c, recovery: r } = ctx;
+
+      // Recovery phase — read the live state machine (populated by runner)
+      if (r && r.enabled && r.inRecovery) {
+        const ct = r.currentSide === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+        const tempCfg = { ...c, stake: r.currentStake, durationTicks: c.durationTicks };
+        return enterDigitBarrier(
+          ct, r.currentBarrier, tempCfg,
+          `RECOVERY ${r.currentSide} ${r.currentBarrier} @ $${r.currentStake.toFixed(2)} ` +
+          `(triggered after ${r.threshold}L · trade ${r.tradesInRecovery + 1}/${r.maxTrades} · total triggers=${r.triggerCount})`
+        );
+      }
+
+      // Base phase
+      const ct = c.side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+      return enterDigitBarrier(
+        ct, Number(c.barrier), c,
+        `BASE ${c.side} ${c.barrier} @ $${Number(c.stake).toFixed(2)} ` +
+        `(losses to recovery=${r ? Math.max(0, r.threshold - r.lossCount) : 'n/a'})`
+      );
+    },
+  },
 };
 
 // ── Session-level risk defaults (applied to ALL bots) ──
@@ -1230,6 +1306,32 @@ for (const id in BOTS) {
   }
 }
 
+// ── Threshold Switch Recovery defaults ──
+// Applied to every synthetic_digit + synthetic_binary bot so the recovery
+// config group appears in their start form. Off by default everywhere
+// except threshold_switch_recovery (which opts in via its own defaultConfig).
+//
+// IMPORTANT: only bots whose evaluate() reads ctx.recovery will do
+// barrier/side switching. For other bots, recovery only escalates STAKE
+// (via runner's _getEffectiveStake). That is intentional — the existing
+// z-score / binary bots produce their own contractType every cycle.
+const RECOVERY_DEFAULTS = {
+  recoveryEnabled: false,
+  recoveryMode: 'threshold_switch',
+  recoveryLossesThreshold: 2,
+  recoveryStake: 4,
+  recoveryBarrier: 4,
+  recoverySide: 'UNDER',
+  recoveryTrades: 1,
+};
+
+for (const id in BOTS) {
+  const ac = BOTS[id].assetClass;
+  if (ac === 'synthetic_digit' || ac === 'synthetic_binary') {
+    BOTS[id].defaultConfig = Object.assign({}, RECOVERY_DEFAULTS, BOTS[id].defaultConfig);
+  }
+}
+
 // ── High-variance overrides ──
 BOTS.touch_hunter.defaultConfig.stopAfterLosses = 0;
 BOTS.touch_hunter.defaultConfig.botTakeProfit = 0;
@@ -1259,6 +1361,7 @@ module.exports = {
   BOTS,
   RISK_DEFAULTS,
   COMPOUND_DEFAULTS,
+  RECOVERY_DEFAULTS,
   getBot,
   listBots,
   listEnabledBots,
