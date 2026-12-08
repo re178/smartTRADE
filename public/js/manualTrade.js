@@ -1,88 +1,76 @@
 // public/js/manualTrade.js
 // Manual Over/Under — pick digit → pick side → Execute.
 //
-// [LIVE-CURSOR] A green circle slides along a track BELOW the digits,
-//   landing on the digit that just appeared. Pulses on each move.
-//   Leaves a fading trail so you can see the recent path.
+// [FIX-SYMBOL-RESPECT] The user's symbol choice is NEVER auto-changed.
+//   If the selected symbol has no data, the banner clearly says so and
+//   offers clickable chips for symbols that DO have data. User chooses.
 //
-// Everything else unchanged from previous version:
-//   • Digit cards (clickable, OVER%/UNDER%)
-//   • Flash the new digit
-//   • Last: badge
-//   • Live tick stream strip
-//   • OVER/UNDER side selection
-//   • Execute button (recovery-aware)
-//   • Auto mode (sweep + fire on target)
-//   • Session PnL / TP / SL / recovery tracking
+// [FIX-CHAIN] window.onDigitUpdate is installed inside DOMContentLoaded
+//   with setTimeout(0), chaining AFTER digits.js has set its own.
 
 'use strict';
 
 (function () {
-  // ──────────────────────────────────────────────────────────
-  //  Config + session
-  // ──────────────────────────────────────────────────────────
   const C = {
     symbol: '1HZ100V',
-    stake: 1,
-    ticks: 1,
-    tp: 5,
-    sl: 5,
-    recoveryEnabled: true,
-    recoveryThreshold: 2,
-    recoverySide: 'UNDER',
-    recoveryBarrier: 4,
-    recoveryStake: 4,
+    stake: 1, ticks: 1, tp: 5, sl: 5,
+    recoveryEnabled: true, recoveryThreshold: 2,
+    recoverySide: 'UNDER', recoveryBarrier: 4, recoveryStake: 4,
   };
 
   const S = {
-    selectedBarrier: 6,
-    selectedSide: 'OVER',
-    view: null,
-    lastDigit: null,
-    lastDigitAt: 0,
-    lastArrow: 'flat',
-    tickHistory: [],
-    // session
-    trades: [],
-    sessionPnl: 0,
-    consecutiveLosses: 0,
-    recoveryPending: false,
-    stopped: false,
-    stopReason: null,
-    firing: false,
-    // auto
-    autoMode: false,
-    cursorPos: -1,
-    autoTimer: null,
-    autoDwellTimer: null,
-    // live cursor trail
-    lastCursorLeft: null,
+    selectedBarrier: 6, selectedSide: 'OVER', view: null,
+    lastDigit: null, lastDigitAt: 0, lastArrow: 'flat', tickHistory: [],
+    trades: [], sessionPnl: 0, consecutiveLosses: 0, recoveryPending: false,
+    stopped: false, stopReason: null, firing: false,
+    autoMode: false, cursorPos: -1, autoTimer: null, autoDwellTimer: null,
+    lastCursorLeft: null, hasHandler: false,
+    availableSymbols: [],   // tracks which symbols have live data
   };
 
-  const SYMBOLS = ['1HZ10V','1HZ25V','1HZ50V','1HZ75V','1HZ100V','1HZ150V','1HZ250V','R_10','R_25','R_50','R_75','R_100'];
+  const SYMBOLS = ['1HZ10V','1HZ25V','1HZ50V','1HZ75V','1HZ100V','1HZ150V','1HZ250V','R_10','R_25','R_50','R_75','R_100','EURUSD','GBPUSD','USDJPY'];
   const TICK_PRESETS = [1, 2, 3, 5, 10];
-  const POLL_MS = 800;
-  const AUTO_STEP_MS = 180;
-  const AUTO_DWELL_MS = 250;
-  const TICK_HISTORY_MAX = 20;
-  const TRAIL_MAX = 8;
+  const POLL_MS = 800, AUTO_STEP_MS = 180, AUTO_DWELL_MS = 250;
+  const TICK_HISTORY_MAX = 20, TRAIL_MAX = 8;
 
   let pollTimer = null;
-
   function $(id) { return document.getElementById(id); }
 
   // ──────────────────────────────────────────────────────────
-  //  Digit update (chained)
+  //  Fetch /api/digit to know what's streaming
   // ──────────────────────────────────────────────────────────
-  const _prev = window.onDigitUpdate;
-  window.onDigitUpdate = function (data) {
-    if (typeof _prev === 'function') { try { _prev(data); } catch (_) {} }
+  async function refreshAvailableSymbols() {
+    try {
+      const res = await fetch('/api/digit');
+      if (!res.ok) return;
+      const views = await res.json();
+      const syms = Object.keys(views || {})
+        .filter(k => views[k] && Number(views[k].sampleSize) > 0)
+        .sort();
+      S.availableSymbols = syms;
+      renderSymbolStatus();
+    } catch (e) {
+      console.warn('[manualTrade] refreshAvailableSymbols failed:', e);
+    }
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  Digit handler
+  // ──────────────────────────────────────────────────────────
+  function handleDigitUpdate(data) {
     if (!data || !data.symbol) return;
-    if (String(data.symbol).toUpperCase() !== String(C.symbol).toUpperCase()) return;
+    const sym = String(data.symbol).toUpperCase();
+
+    // Track live symbols passively as they arrive
+    if (Number(data.sampleSize) > 0 && !S.availableSymbols.includes(sym)) {
+      S.availableSymbols.push(sym);
+      S.availableSymbols.sort();
+      renderSymbolStatus();
+    }
+
+    if (sym !== String(C.symbol).toUpperCase()) return;
 
     S.view = data;
-
-    // Detect new tick
     const incomingDigit = Number(data.currentDigit);
     const incomingArrow = data.arrow || 'flat';
     let newTick = false;
@@ -103,21 +91,17 @@
       }
     }
 
-    // Render — always refresh %s; on new tick also animate
-    if ($('mtRoot')) {
-      renderDigits();
-      renderSide();
-      renderExecute();
-      renderStatus();
+    if (!$('mtRoot')) return;
 
-      if (newTick) {
-        flashDigit(S.lastDigit);            // pulse the digit card
-        moveCursorTo(S.lastDigit);          // slide the cursor
-        renderLastTick();                   // header badge
-        renderTickHistory();                // stream strip
-      }
+    renderDigits(); renderSide(); renderExecute(); renderStatus(); renderSymbolStatus();
+
+    if (newTick) {
+      flashDigit(S.lastDigit);
+      moveCursorTo(S.lastDigit);
+      renderLastTick();
+      renderTickHistory();
     }
-  };
+  }
 
   // ──────────────────────────────────────────────────────────
   //  Stats
@@ -162,7 +146,6 @@
       <div class="card shadow-sm mb-3">
         <div class="card-body p-3">
 
-          <!-- Header -->
           <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
             <h5 class="mb-0"><i class="fas fa-hand-pointer me-1 text-primary"></i>Manual Over / Under</h5>
             <div class="d-flex gap-2 align-items-center">
@@ -179,7 +162,10 @@
             </div>
           </div>
 
-          <!-- Config -->
+          <div id="mtSymbolStatus" class="alert alert-info py-2 small mb-3">
+            <i class="fas fa-spinner fa-spin me-1"></i>Checking server for available symbols…
+          </div>
+
           <div class="row g-2 mb-3 p-2" style="background:#f8f9fa; border-radius:8px;">
             <div class="col-6 col-md-2">
               <label class="form-label small text-muted mb-1">Symbol</label>
@@ -209,7 +195,6 @@
             </div>
           </div>
 
-          <!-- Recovery -->
           <div class="border rounded p-2 mb-3" style="background:#fffbea;">
             <div class="row g-2 align-items-center">
               <div class="col-auto">
@@ -242,7 +227,6 @@
             </div>
           </div>
 
-          <!-- Status -->
           <div class="d-flex flex-wrap gap-3 align-items-center p-2 mb-3 rounded"
                style="background:#eff6ff; border:1px solid #bfdbfe; font-size:0.85rem;">
             <span id="mtStatusPnl"><strong>PnL:</strong> $0.00</span>
@@ -253,28 +237,19 @@
             <span id="mtStopReason" class="fw-bold text-danger"></span>
           </div>
 
-          <!-- STEP 1 -->
           <div class="mb-2">
             <div class="fw-bold small text-uppercase text-muted mb-2" style="letter-spacing:0.05em;">
               <span class="badge bg-primary me-1">1</span>Click a digit to set the barrier
             </div>
-
-            <!-- Digit strip + cursor track -->
             <div style="position:relative;">
               <div id="mtDigitStrip" class="d-flex gap-1 w-100" style="min-height:82px;"></div>
-
-              <!-- Live cursor track -->
-              <div id="mtCursorTrack"
-                   style="position:relative; height:34px; margin-top:6px;">
+              <div id="mtCursorTrack" style="position:relative; height:34px; margin-top:6px;">
                 <div style="position:absolute; top:14px; left:0; right:0; height:3px;
-                            background:linear-gradient(90deg,#e2e8f0,#cbd5e1,#e2e8f0);
-                            border-radius:2px;"></div>
+                            background:linear-gradient(90deg,#e2e8f0,#cbd5e1,#e2e8f0); border-radius:2px;"></div>
                 <div id="mtCursorTrail"
-                     style="position:absolute; top:0; left:0; right:0; height:34px;
-                            pointer-events:none;"></div>
+                     style="position:absolute; top:0; left:0; right:0; height:34px; pointer-events:none;"></div>
                 <div id="mtLiveCursor"
-                     style="position:absolute; top:1px; left:5%;
-                            width:32px; height:32px;
+                     style="position:absolute; top:1px; left:5%; width:32px; height:32px;
                             background:#10b981; border-radius:50%;
                             box-shadow:0 0 0 3px #fff, 0 0 14px rgba(16,185,129,0.55);
                             display:flex; align-items:center; justify-content:center;
@@ -292,7 +267,6 @@
             </div>
           </div>
 
-          <!-- Tick stream -->
           <div class="mb-3 p-2 rounded" style="background:#f1f5f9; border:1px solid #e2e8f0;">
             <div class="small text-muted mb-1" style="font-size:0.7rem; text-transform:uppercase; letter-spacing:0.05em;">
               <i class="fas fa-wave-square me-1"></i>Live tick stream
@@ -303,7 +277,6 @@
             </div>
           </div>
 
-          <!-- STEP 2 -->
           <div class="mb-3">
             <div class="fw-bold small text-uppercase text-muted mb-2" style="letter-spacing:0.05em;">
               <span class="badge bg-primary me-1">2</span>Choose OVER or UNDER
@@ -311,7 +284,6 @@
             <div id="mtSideRow" class="d-flex gap-2"></div>
           </div>
 
-          <!-- STEP 3 -->
           <div>
             <div class="fw-bold small text-uppercase text-muted mb-2" style="letter-spacing:0.05em;">
               <span class="badge bg-primary me-1">3</span>Execute
@@ -324,21 +296,80 @@
 
     wireEvents();
     startPolling();
+    renderSymbolStatus();
+    renderExecute();
+    renderStatus();
+    renderDigitsPlaceholder();
+    renderLastTick();
+    renderTickHistory();
     if (S.view) {
-      renderDigits(); renderSide(); renderExecute(); renderStatus();
-      renderLastTick(); renderTickHistory();
-      // Reposition cursor to last known digit
+      renderDigits(); renderSide();
       if (S.lastDigit != null) setTimeout(() => moveCursorTo(S.lastDigit), 100);
-    } else {
-      renderDigitsPlaceholder();
     }
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  [FIX-SYMBOL-RESPECT] Symbol status — clear, no auto-change
+  // ──────────────────────────────────────────────────────────
+  function renderSymbolStatus() {
+    const el = $('mtSymbolStatus');
+    if (!el) return;
+
+    const syms = S.availableSymbols || [];
+    const currentSym = String(C.symbol).toUpperCase();
+    const currentHasData = syms.includes(currentSym);
+
+    if (syms.length === 0) {
+      el.className = 'alert alert-info py-2 small mb-3';
+      el.innerHTML = `<i class="fas fa-spinner fa-spin me-1"></i>
+        Waiting for server to receive its first ticks…
+        <button class="btn btn-sm btn-outline-primary ms-2" id="mtRefreshSyms">Check again</button>`;
+    } else if (currentHasData) {
+      el.className = 'alert alert-success py-2 small mb-3';
+      el.innerHTML = `<i class="fas fa-broadcast-tower me-1"></i>
+        <strong>${currentSym}</strong> is live.
+        <span class="text-muted">Other streaming: ${syms.filter(s => s !== currentSym).join(', ') || '—'}</span>`;
+    } else {
+      el.className = 'alert alert-warning py-2 small mb-3';
+      const chips = syms.map(s => `
+        <button class="btn btn-sm btn-warning py-0 px-2 ms-1" style="font-size:0.75rem;"
+                data-switch-symbol="${s}">${s}</button>`).join('');
+      el.innerHTML = `<i class="fas fa-exclamation-triangle me-1"></i>
+        <strong>${currentSym}</strong> has no tick data yet. Streaming: ${chips}
+        <button class="btn btn-sm btn-outline-secondary py-0 px-2 ms-1" id="mtRefreshSyms"
+                style="font-size:0.75rem;">↻</button>`;
+    }
+
+    const refreshBtn = $('mtRefreshSyms');
+    if (refreshBtn) refreshBtn.onclick = refreshAvailableSymbols;
+
+    el.querySelectorAll('button[data-switch-symbol]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        C.symbol = btn.dataset.switchSymbol;
+        const sel = $('mtSymbol');
+        if (sel) sel.value = C.symbol;
+        S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
+        renderSymbolStatus(); renderDigitsPlaceholder();
+        renderLastTick(); renderTickHistory();
+        renderExecute(); renderStatus();
+        // Fetch once in case this symbol has historical data not yet pushed
+        fetch(`/api/digit/${C.symbol}`).then(r => r.ok ? r.json() : null)
+          .then(d => { if (d && window.onDigitUpdate) window.onDigitUpdate(d); })
+          .catch(() => {});
+      });
+    });
   }
 
   function wireEvents() {
     $('mtSymbol').addEventListener('change', e => {
       C.symbol = e.target.value;
       S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
-      renderShell();
+      renderSymbolStatus(); renderDigitsPlaceholder(); renderLastTick(); renderTickHistory();
+      renderExecute(); renderStatus();
+      // Fetch this symbol's current state (in case backend has historical ticks)
+      fetch(`/api/digit/${C.symbol}`).then(r => r.ok ? r.json() : null)
+        .then(d => { if (d && window.onDigitUpdate) window.onDigitUpdate(d); })
+        .catch(() => {});
     });
     $('mtStake').addEventListener('input', e => { C.stake = Number(e.target.value) || 1; renderExecute(); });
     $('mtTp').addEventListener('input', e => { C.tp = Number(e.target.value) || 0; });
@@ -368,47 +399,32 @@
     });
 
     $('mtAutoBtn').addEventListener('click', toggleAutoMode);
-
-    // Reposition cursor on window resize
-    window.addEventListener('resize', () => {
-      if (S.lastDigit != null) moveCursorTo(S.lastDigit);
-    });
+    window.addEventListener('resize', () => { if (S.lastDigit != null) moveCursorTo(S.lastDigit); });
   }
 
   // ──────────────────────────────────────────────────────────
-  //  [LIVE-CURSOR] Move cursor to a digit + trail
+  //  Cursor
   // ──────────────────────────────────────────────────────────
   function moveCursorTo(digit) {
     const cursor = $('mtLiveCursor');
     const digitEl = document.querySelector(`.mt-digit-card[data-digit="${digit}"]`);
     const trackEl = $('mtCursorTrack');
     if (!cursor || !digitEl || !trackEl) return;
-
     const dRect = digitEl.getBoundingClientRect();
     const tRect = trackEl.getBoundingClientRect();
-    if (dRect.width === 0 || tRect.width === 0) return; // tab hidden
-
+    if (dRect.width === 0 || tRect.width === 0) return;
     const center = dRect.left + dRect.width / 2 - tRect.left;
 
-    // Leave a trail dot at the previous position
-    if (S.lastCursorLeft !== null && Math.abs(S.lastCursorLeft - center) > 6) {
-      addTrailDot(S.lastCursorLeft);
-    }
+    if (S.lastCursorLeft !== null && Math.abs(S.lastCursorLeft - center) > 6) addTrailDot(S.lastCursorLeft);
 
-    // Slide cursor
     cursor.style.opacity = '1';
     cursor.style.left = `${center}px`;
     cursor.style.transform = 'translateX(-50%) scale(1.35)';
-    setTimeout(() => {
-      cursor.style.transform = 'translateX(-50%) scale(1)';
-    }, 180);
+    setTimeout(() => { cursor.style.transform = 'translateX(-50%) scale(1)'; }, 180);
 
-    // Update the number inside
     const digitSpan = $('mtLiveCursorDigit');
     if (digitSpan) digitSpan.textContent = String(digit);
 
-    // Color shift based on digit parity for extra visual sense
-    // even = green, odd = blue-ish (so you see parity movement)
     if (digit % 2 === 0) {
       cursor.style.background = '#10b981';
       cursor.style.boxShadow = '0 0 0 3px #fff, 0 0 14px rgba(16,185,129,0.55)';
@@ -416,7 +432,6 @@
       cursor.style.background = '#3b82f6';
       cursor.style.boxShadow = '0 0 0 3px #fff, 0 0 14px rgba(59,130,246,0.55)';
     }
-
     S.lastCursorLeft = center;
   }
 
@@ -424,23 +439,16 @@
     const trail = $('mtCursorTrail');
     if (!trail) return;
     const dot = document.createElement('div');
-    dot.style.cssText = `
-      position:absolute; top:18px; left:${leftPx}px;
-      width:9px; height:9px; background:#10b981;
-      border-radius:50%; transform:translateX(-50%);
-      opacity:0.65; transition:opacity 1.3s ease-out;
-      pointer-events:none;
-    `;
+    dot.style.cssText = `position:absolute; top:18px; left:${leftPx}px;
+      width:9px; height:9px; background:#10b981; border-radius:50%;
+      transform:translateX(-50%); opacity:0.65;
+      transition:opacity 1.3s ease-out; pointer-events:none;`;
     trail.appendChild(dot);
-    // Fade out then remove
     requestAnimationFrame(() => { dot.style.opacity = '0'; });
     setTimeout(() => dot.remove(), 1500);
     while (trail.children.length > TRAIL_MAX) trail.firstChild.remove();
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Flash digit card
-  // ──────────────────────────────────────────────────────────
   function flashDigit(d) {
     const card = document.querySelector(`.mt-digit-card[data-digit="${d}"]`);
     if (!card) return;
@@ -449,14 +457,10 @@
     card.style.transform = 'scale(1.06)';
     setTimeout(() => {
       card.style.transition = 'all 0.4s ease';
-      card.style.boxShadow = '';
-      card.style.transform = 'scale(1)';
+      card.style.boxShadow = ''; card.style.transform = 'scale(1)';
     }, 50);
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Last: badge + tick history
-  // ──────────────────────────────────────────────────────────
   function renderLastTick() {
     const el = $('mtLastTickBadge');
     if (!el) return;
@@ -465,8 +469,7 @@
     const color = arrowColor(S.lastArrow);
     el.innerHTML = `Last: <strong style="font-size:1.2rem; color:#1a73e8;">${S.lastDigit}</strong>
                     <span style="color:${color}; font-weight:700; font-size:1.1rem;">${glyph}</span>`;
-    el.style.background = '#d1fae5';
-    el.style.borderColor = '#10b981';
+    el.style.background = '#d1fae5'; el.style.borderColor = '#10b981';
     setTimeout(() => { el.style.background = '#f8f9fa'; el.style.borderColor = '#dee2e6'; }, 350);
   }
 
@@ -481,16 +484,13 @@
     for (let i = 0; i < S.tickHistory.length; i++) {
       const t = S.tickHistory[i];
       const isNewest = i === 0;
-      const bg = isNewest ? '#10b981' : '#fff';
-      const fg = isNewest ? '#fff' : '#212529';
-      const border = isNewest ? '2px solid #059669' : '1px solid #cbd5e1';
-      const size = isNewest ? '1.5rem' : '1.15rem';
-      const pad = isNewest ? '4px 10px' : '2px 8px';
       html += `
         <div style="display:inline-flex; align-items:center; gap:3px;
-                    background:${bg}; color:${fg}; border:${border};
-                    border-radius:6px; padding:${pad}; font-weight:700;
-                    font-size:${size}; line-height:1;
+                    background:${isNewest ? '#10b981' : '#fff'};
+                    color:${isNewest ? '#fff' : '#212529'};
+                    border:${isNewest ? '2px solid #059669' : '1px solid #cbd5e1'};
+                    border-radius:6px; padding:${isNewest ? '4px 10px' : '2px 8px'};
+                    font-weight:700; font-size:${isNewest ? '1.5rem' : '1.15rem'}; line-height:1;
                     box-shadow:${isNewest ? '0 0 8px rgba(16,185,129,0.5)' : 'none'};
                     transition:all 0.2s;">
           ${t.digit}
@@ -500,13 +500,17 @@
     el.innerHTML = html;
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Digit cards (STEP 1)
-  // ──────────────────────────────────────────────────────────
   function renderDigitsPlaceholder() {
     const el = $('mtDigitStrip');
     if (!el) return;
-    el.innerHTML = '<div class="text-muted small p-3 w-100 text-center">Waiting for digit data…</div>';
+    const sym = C.symbol;
+    const has = S.availableSymbols.includes(String(sym).toUpperCase());
+    el.innerHTML = `
+      <div class="text-muted small p-3 w-100 text-center">
+        ${has
+          ? `Waiting for next tick on <strong>${sym}</strong>…`
+          : `No data for <strong>${sym}</strong> — see banner above for live symbols`}
+      </div>`;
   }
 
   function renderDigits() {
@@ -521,18 +525,13 @@
       const up = pctUnder(S.view, d);
       const overValid = d < 9;
       const underValid = d > 0;
-
       const isSelected = d === S.selectedBarrier;
       const isCursor = S.autoMode && S.cursorPos === d;
       const isCursorTarget = isCursor && d === S.selectedBarrier;
 
-      const border = isCursorTarget
-        ? '3px solid #e17055'
-        : isCursor
-          ? '3px dashed #e17055'
-          : isSelected
-            ? '3px solid #1a73e8'
-            : '1px solid #dee2e6';
+      const border = isCursorTarget ? '3px solid #e17055'
+        : isCursor ? '3px dashed #e17055'
+        : isSelected ? '3px solid #1a73e8' : '1px solid #dee2e6';
       const bg = isSelected ? '#e0f2fe' : (isCursor ? '#fff7ed' : '#fff');
 
       html += `
@@ -555,7 +554,6 @@
         </div>`;
     }
     el.innerHTML = html;
-
     el.querySelectorAll('.mt-digit-card').forEach(card => {
       card.addEventListener('click', () => {
         S.selectedBarrier = Number(card.dataset.digit);
@@ -564,9 +562,6 @@
     });
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Side selector
-  // ──────────────────────────────────────────────────────────
   function renderSide() {
     const el = $('mtSideRow');
     if (!el) return;
@@ -575,19 +570,15 @@
     const underValid = b > 0;
     const overCls = S.selectedSide === 'OVER' ? 'btn-success' : 'btn-outline-success';
     const underCls = S.selectedSide === 'UNDER' ? 'btn-danger' : 'btn-outline-danger';
-
     el.innerHTML = `
-      <button class="btn ${overCls} flex-fill" data-side="OVER" ${overValid ? '' : 'disabled'}
-              title="${overValid ? '' : 'OVER 9 impossible'}">
+      <button class="btn ${overCls} flex-fill" data-side="OVER" ${overValid ? '' : 'disabled'}>
         <i class="fas fa-arrow-up me-1"></i>OVER ${b}
         ${overValid && S.view ? `<span class="ms-2 small">(${pctOver(S.view, b).toFixed(1)}%)</span>` : ''}
       </button>
-      <button class="btn ${underCls} flex-fill" data-side="UNDER" ${underValid ? '' : 'disabled'}
-              title="${underValid ? '' : 'UNDER 0 impossible'}">
+      <button class="btn ${underCls} flex-fill" data-side="UNDER" ${underValid ? '' : 'disabled'}>
         <i class="fas fa-arrow-down me-1"></i>UNDER ${b}
         ${underValid && S.view ? `<span class="ms-2 small">(${pctUnder(S.view, b).toFixed(1)}%)</span>` : ''}
       </button>`;
-
     el.querySelectorAll('button[data-side]').forEach(btn => {
       btn.addEventListener('click', () => {
         S.selectedSide = btn.dataset.side;
@@ -596,26 +587,18 @@
     });
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Execute (STEP 3)
-  // ──────────────────────────────────────────────────────────
   function renderExecute() {
     const el = $('mtExecuteRow');
     if (!el) return;
     const eff = effectiveConfig();
     const busy = S.firing || hasOpenTrade();
     const stopped = S.stopped;
-    const invalid =
-      (eff.side === 'OVER' && eff.barrier >= 9) ||
-      (eff.side === 'UNDER' && eff.barrier <= 0);
+    const invalid = (eff.side === 'OVER' && eff.barrier >= 9) || (eff.side === 'UNDER' && eff.barrier <= 0);
     const disabled = busy || stopped || invalid;
-
     const winPct = eff.side === 'OVER'
       ? (S.view ? pctOver(S.view, eff.barrier) : 0)
       : (S.view ? pctUnder(S.view, eff.barrier) : 0);
-
     const btnCls = eff.isRecovery ? 'btn-warning' : (eff.side === 'OVER' ? 'btn-success' : 'btn-danger');
-
     const label = eff.isRecovery
       ? `🔄 EXECUTE RECOVERY · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)}`
       : `▶ EXECUTE · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)} · ${C.ticks}t`;
@@ -625,26 +608,19 @@
       : (S.view
           ? `<span style="color:${colorPct(winPct)}; font-weight:700;">${winPct.toFixed(1)}%</span> win chance (historical)`
           : '<span class="text-muted">waiting for digit data…</span>');
-
     const reason = stopped
       ? `<span class="text-danger fw-bold">⛔ ${S.stopReason}</span>`
-      : busy
-        ? '<span class="text-warning">⏳ trade pending…</span>'
-        : '';
+      : busy ? '<span class="text-warning">⏳ trade pending…</span>' : '';
 
     el.innerHTML = `
       <div class="d-flex flex-wrap gap-2 align-items-center">
         <button class="btn ${btnCls} btn-lg px-4" id="mtExecuteBtn" ${disabled ? 'disabled' : ''}>${label}</button>
         <div class="small">${winInfo} ${reason}</div>
       </div>`;
-
     const btn = $('mtExecuteBtn');
     if (btn) btn.addEventListener('click', executeClick);
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Status
-  // ──────────────────────────────────────────────────────────
   function renderStatus() {
     const pnlEl = $('mtStatusPnl');
     const tradesEl = $('mtStatusTrades');
@@ -659,58 +635,38 @@
     }
     if (tradesEl) tradesEl.innerHTML = `<strong>Trades:</strong> ${S.trades.length}`;
     if (lossesEl) lossesEl.innerHTML = `<strong>Losses:</strong> ${S.consecutiveLosses}`;
-
     if (recEl) {
-      if (!C.recoveryEnabled) {
-        recEl.innerHTML = '<strong>Recovery:</strong> <span class="text-muted">off</span>';
-      } else if (S.recoveryPending) {
-        recEl.innerHTML = `<strong>Recovery:</strong> <span class="text-warning fw-bold">PENDING → next Execute fires ${C.recoverySide} ${C.recoveryBarrier} @ $${C.recoveryStake}</span>`;
-      } else {
-        const rem = Math.max(0, C.recoveryThreshold - S.consecutiveLosses);
-        recEl.innerHTML = `<strong>Recovery:</strong> armed · ${S.consecutiveLosses}/${C.recoveryThreshold} to switch`;
-      }
+      if (!C.recoveryEnabled) recEl.innerHTML = '<strong>Recovery:</strong> <span class="text-muted">off</span>';
+      else if (S.recoveryPending) recEl.innerHTML = `<strong>Recovery:</strong> <span class="text-warning fw-bold">PENDING → next Execute fires ${C.recoverySide} ${C.recoveryBarrier} @ $${C.recoveryStake}</span>`;
+      else recEl.innerHTML = `<strong>Recovery:</strong> armed · ${S.consecutiveLosses}/${C.recoveryThreshold} to switch`;
     }
-
     const pendingCount = S.trades.filter(t => !t.resolved).length;
     if (pendingEl) pendingEl.innerHTML = pendingCount > 0 ? `<i class="fas fa-spinner fa-spin me-1"></i>${pendingCount} pending…` : '';
     if (stopEl) stopEl.innerHTML = S.stopped ? `⛔ ${S.stopReason} — Reset to trade again` : '';
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Fire
-  // ──────────────────────────────────────────────────────────
   async function executeClick() {
     if (S.firing) return;
     if (hasOpenTrade()) { window._liveToast?.('Wait for current trade to close', 'warn'); return; }
     if (S.stopped) { window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn'); return; }
-
     const eff = effectiveConfig();
     if (eff.side === 'OVER' && eff.barrier >= 9) { window._liveToast?.('OVER 9 impossible', 'warn'); return; }
     if (eff.side === 'UNDER' && eff.barrier <= 0) { window._liveToast?.('UNDER 0 impossible', 'warn'); return; }
     if (!Number.isFinite(eff.stake) || eff.stake < 0.35) { window._liveToast?.('Stake must be >= $0.35', 'warn'); return; }
 
-    S.firing = true;
-    renderExecute();
-
+    S.firing = true; renderExecute();
     try {
       const res = await fetch('/api/bots/manual/trade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          symbol: C.symbol, side: eff.side, barrier: eff.barrier,
-          stake: eff.stake, ticks: C.ticks,
-        }),
+        body: JSON.stringify({ symbol: C.symbol, side: eff.side, barrier: eff.barrier, stake: eff.stake, ticks: C.ticks }),
       });
       const data = await res.json().catch(() => ({}));
       if (!data.success) { window._liveToast?.(`Fire failed: ${data.error || 'unknown'}`, 'error'); return; }
-
       S.trades.push({
-        contractId: String(data.contractId),
-        side: eff.side, barrier: eff.barrier, stake: eff.stake,
-        isRecovery: eff.isRecovery,
-        firedAt: Date.now(), seenOpenAt: null, resolved: false, pnl: null, result: null,
+        contractId: String(data.contractId), side: eff.side, barrier: eff.barrier, stake: eff.stake,
+        isRecovery: eff.isRecovery, firedAt: Date.now(), seenOpenAt: null, resolved: false, pnl: null, result: null,
       });
-
       window._liveToast?.(
         `${eff.isRecovery ? '🔄 RECOVERY · ' : ''}${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)}`,
         eff.isRecovery ? 'warning' : 'success'
@@ -718,18 +674,12 @@
     } catch (err) {
       window._liveToast?.('Fire failed: ' + err.message, 'error');
     } finally {
-      S.firing = false;
-      renderExecute(); renderStatus();
+      S.firing = false; renderExecute(); renderStatus();
     }
   }
 
-  function hasOpenTrade() {
-    return S.trades.some(t => !t.resolved && t.seenOpenAt);
-  }
+  function hasOpenTrade() { return S.trades.some(t => !t.resolved && t.seenOpenAt); }
 
-  // ──────────────────────────────────────────────────────────
-  //  Polling — resolve trades
-  // ──────────────────────────────────────────────────────────
   function startPolling() {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(checkPending, POLL_MS);
@@ -738,78 +688,51 @@
   function checkPending() {
     const positions = (window.dashboardState && window.dashboardState.positions) || [];
     const states = (window.dashboardState && window.dashboardState.contractStates) || {};
-    const now = Date.now();
-    let changed = false;
-
+    const now = Date.now(); let changed = false;
     for (const t of S.trades) {
       if (t.resolved) continue;
       const pos = positions.find(p => String(p.id ?? p.contractId) === t.contractId);
-      if (pos) {
-        if (!t.seenOpenAt) { t.seenOpenAt = now; changed = true; }
-        t.lastPnl = Number(pos.unrealizedPL) || 0;
-        continue;
-      }
+      if (pos) { if (!t.seenOpenAt) { t.seenOpenAt = now; changed = true; } t.lastPnl = Number(pos.unrealizedPL) || 0; continue; }
       if (!t.seenOpenAt) {
         if (now - t.firedAt > 6000) { resolveTrade(t, states[t.contractId]?.currentProfit ?? 0); changed = true; }
         continue;
       }
       const finalPnl = states[t.contractId]?.currentProfit ?? t.lastPnl ?? 0;
-      resolveTrade(t, Number(finalPnl) || 0);
-      changed = true;
+      resolveTrade(t, Number(finalPnl) || 0); changed = true;
     }
-
     if (changed) { renderExecute(); renderStatus(); renderDigits(); }
   }
 
   function resolveTrade(t, pnl) {
-    t.resolved = true;
-    t.pnl = pnl;
+    t.resolved = true; t.pnl = pnl;
     t.result = pnl > 0 ? 'WIN' : pnl < 0 ? 'LOSS' : 'BREAKEVEN';
-    t.closedAt = Date.now();
-    S.sessionPnl += pnl;
-
-    if (t.isRecovery) {
-      S.recoveryPending = false;
-      S.consecutiveLosses = 0;
-    } else if (t.result === 'WIN') {
-      S.consecutiveLosses = 0;
-    } else if (t.result === 'LOSS') {
+    t.closedAt = Date.now(); S.sessionPnl += pnl;
+    if (t.isRecovery) { S.recoveryPending = false; S.consecutiveLosses = 0; }
+    else if (t.result === 'WIN') { S.consecutiveLosses = 0; }
+    else if (t.result === 'LOSS') {
       S.consecutiveLosses++;
       if (C.recoveryEnabled && S.consecutiveLosses >= C.recoveryThreshold) {
-        S.recoveryPending = true;
-        S.consecutiveLosses = 0;
+        S.recoveryPending = true; S.consecutiveLosses = 0;
       }
     }
-
-    if (C.tp > 0 && S.sessionPnl >= C.tp) {
-      S.stopped = true; S.stopReason = `TP hit +$${S.sessionPnl.toFixed(2)}`; stopAutoMode();
-    } else if (C.sl > 0 && S.sessionPnl <= -C.sl) {
-      S.stopped = true; S.stopReason = `SL hit $${S.sessionPnl.toFixed(2)}`; stopAutoMode();
-    }
-
+    if (C.tp > 0 && S.sessionPnl >= C.tp) { S.stopped = true; S.stopReason = `TP hit +$${S.sessionPnl.toFixed(2)}`; stopAutoMode(); }
+    else if (C.sl > 0 && S.sessionPnl <= -C.sl) { S.stopped = true; S.stopReason = `SL hit $${S.sessionPnl.toFixed(2)}`; stopAutoMode(); }
     window._liveToast?.(
       `${t.result} ${t.side} ${t.barrier} · ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`,
       t.result === 'WIN' ? 'success' : 'error'
     );
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Auto mode
-  // ──────────────────────────────────────────────────────────
   function toggleAutoMode() {
-    const btn = $('mtAutoBtn');
-    if (!btn) return;
+    const btn = $('mtAutoBtn'); if (!btn) return;
     if (S.autoMode) { stopAutoMode(); return; }
+    if (!S.view) { window._liveToast?.('No digit data for ' + C.symbol, 'warn'); return; }
     if (hasOpenTrade()) { window._liveToast?.('Wait for current trade to close', 'warn'); return; }
     if (S.stopped) { window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn'); return; }
-
-    S.autoMode = true;
-    S.cursorPos = 0;
-    btn.classList.remove('btn-outline-primary');
-    btn.classList.add('btn-primary');
+    S.autoMode = true; S.cursorPos = 0;
+    btn.classList.remove('btn-outline-primary'); btn.classList.add('btn-primary');
     btn.innerHTML = '<i class="fas fa-stop"></i> Auto: ON';
-    renderDigits();
-    startAutoSweep();
+    renderDigits(); startAutoSweep();
   }
 
   function startAutoSweep() {
@@ -838,21 +761,16 @@
   }
 
   function stopAutoMode() {
-    S.autoMode = false;
-    S.cursorPos = -1;
+    S.autoMode = false; S.cursorPos = -1;
     stopAutoSweepTimers();
     const btn = $('mtAutoBtn');
     if (btn) {
-      btn.classList.remove('btn-primary');
-      btn.classList.add('btn-outline-primary');
+      btn.classList.remove('btn-primary'); btn.classList.add('btn-outline-primary');
       btn.innerHTML = '<i class="fas fa-magic"></i> Auto: OFF';
     }
     renderDigits();
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Mount
-  // ──────────────────────────────────────────────────────────
   function mount() {
     const target = $('manualTradeContainer');
     if (!target) return;
@@ -864,10 +782,24 @@
       target.appendChild(root);
     }
     renderShell();
+    refreshAvailableSymbols();
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    setTimeout(() => {
+      const _prev = window.onDigitUpdate;
+      window.onDigitUpdate = function (data) {
+        if (typeof _prev === 'function') { try { _prev(data); } catch (e) { console.warn('[manualTrade] prev threw:', e); } }
+        try { handleDigitUpdate(data); } catch (e) { console.warn('[manualTrade] own threw:', e); }
+      };
+      S.hasHandler = true;
+      console.log('[manualTrade] digit handler chained');
+      if (S.view && S.lastDigit != null) setTimeout(() => moveCursorTo(S.lastDigit), 100);
+    }, 0);
+
     setTimeout(mount, 200);
+    setInterval(refreshAvailableSymbols, 15000);
+
     const section = document.getElementById('section-bots');
     if (section && typeof MutationObserver !== 'undefined') {
       const obs = new MutationObserver(() => { if (!$('mtRoot')) mount(); });
@@ -875,5 +807,5 @@
     }
   });
 
-  window.manualTrade = { mount, state: S, config: C };
+  window.manualTrade = { mount, state: S, config: C, refreshAvailableSymbols, get hasHandler() { return S.hasHandler; } };
 })();
