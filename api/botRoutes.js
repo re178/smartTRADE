@@ -1,5 +1,11 @@
 // api/botRoutes.js
 // Bot lifecycle + run history + FULL ANALYTICS + digit analysis endpoints.
+//
+// [FEATURE-MANUAL-TRADE] Added POST /bots/manual/trade — single-shot
+//   manual over/under fire. Stateless from the server's perspective:
+//   fires one contract via contractService and returns immediately.
+//   Session tracking (PnL, TP/SL, recovery, trade resolution) lives in
+//   public/js/manualTrade.js on the client.
 
 'use strict';
 
@@ -10,6 +16,7 @@ const botRunner = require('../core/bots/runner');
 const { listBots, getBot } = require('../core/bots/registry');
 const BotRun = require('../models/BotRun');
 const digitAnalyzer = require('../core/intelligence/digit/analyzer');
+const contractService = require('../core/execution/contractService');
 const logger = require('../infrastructure/logger') || console;
 
 // ============================================================
@@ -71,13 +78,13 @@ router.delete('/bots/runs', async (req, res) => {
 });
 
 // ============================================================
-// 3. FULL ANALYTICS ENGINE (New)
+// 3. FULL ANALYTICS ENGINE
 // ============================================================
 // Generates deep reports: Overall stats per bot, Daily breakdown, Monthly breakdown.
 router.get('/bots/analytics', async (req, res) => {
   try {
     const runs = await BotRun.find({ status: 'CLOSED' }).lean();
-    
+
     const byBot = {};
     const byDay = {};
     const byMonth = {};
@@ -91,8 +98,7 @@ router.get('/bots/analytics', async (req, res) => {
       const isWin = run.result === 'WIN';
       const botId = run.botId;
       const dateObj = new Date(run.closedAt || run.openedAt);
-      
-      // Date grouping keys (YYYY-MM-DD and YYYY-MM)
+
       const dayKey = dateObj.toISOString().slice(0, 10);
       const monthKey = dateObj.toISOString().slice(0, 7);
 
@@ -101,7 +107,6 @@ router.get('/bots/analytics', async (req, res) => {
       if (isWin) globalWins++;
       else if (run.result === 'LOSS') globalLosses++;
 
-      // --- 1. Group by Bot ---
       if (!byBot[botId]) {
         byBot[botId] = { botId, trades: 0, wins: 0, losses: 0, pnl: 0, winRate: 0, avgPnl: 0 };
       }
@@ -110,7 +115,6 @@ router.get('/bots/analytics', async (req, res) => {
       if (isWin) byBot[botId].wins++;
       else if (run.result === 'LOSS') byBot[botId].losses++;
 
-      // --- 2. Group by Day ---
       if (!byDay[dayKey]) {
         byDay[dayKey] = { date: dayKey, trades: 0, wins: 0, losses: 0, pnl: 0 };
       }
@@ -119,7 +123,6 @@ router.get('/bots/analytics', async (req, res) => {
       if (isWin) byDay[dayKey].wins++;
       else if (run.result === 'LOSS') byDay[dayKey].losses++;
 
-      // --- 3. Group by Month ---
       if (!byMonth[monthKey]) {
         byMonth[monthKey] = { month: monthKey, trades: 0, wins: 0, losses: 0, pnl: 0 };
       }
@@ -129,7 +132,6 @@ router.get('/bots/analytics', async (req, res) => {
       else if (run.result === 'LOSS') byMonth[monthKey].losses++;
     });
 
-    // Calculate win rates and averages for Bots
     Object.values(byBot).forEach(b => {
       b.winRate = b.trades > 0 ? ((b.wins / b.trades) * 100).toFixed(1) : 0;
       b.avgPnl = b.trades > 0 ? (b.pnl / b.trades).toFixed(2) : 0;
@@ -145,7 +147,7 @@ router.get('/bots/analytics', async (req, res) => {
         winRate: globalWinRate,
         totalPnL: globalTotalPnL.toFixed(2),
       },
-      bots: Object.values(byBot).sort((a, b) => b.pnl - a.pnl), // Ranked by PnL
+      bots: Object.values(byBot).sort((a, b) => b.pnl - a.pnl),
       daily: Object.values(byDay).sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 30),
       monthly: Object.values(byMonth).sort((a, b) => new Date(b.month) - new Date(a.month)).slice(0, 12),
     });
@@ -184,15 +186,6 @@ router.post('/bots/instance/:instanceId/stop', (req, res) => {
 // Fires ONE cycle on the instance with the force-real flag set; if the
 // bot's evaluate() returns ENTER, it bypasses the shadow gate and places
 // a REAL trade at full stake. If it returns WAIT, nothing fires.
-//
-// Response shapes:
-//   200 { success: true,  fired: true,  reason, lastReason }
-//   400 { success: false, fired: false, error }   ← no signal this cycle, busy, cooldown
-//   404 { success: false, error: 'Instance not found' }
-//   500 { success: false, error }
-//
-// MUST be declared before GET /bots/:botId (see below) so the more
-// specific /bots/instance/... path is matched first.
 router.post('/bots/instance/:instanceId/force-real', async (req, res) => {
   try {
     const result = await botRunner.forceRealTrade(req.params.instanceId);
@@ -241,7 +234,7 @@ router.get('/bots/:botId/runs', async (req, res) => {
 // ============================================================
 
 router.get('/digit', (req, res) => {
-  try { res.json(digitAnalyzer.getAllViews() || {}); } 
+  try { res.json(digitAnalyzer.getAllViews() || {}); }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -254,8 +247,97 @@ router.get('/digit/:symbol', (req, res) => {
 });
 
 router.get('/digit/:symbol/signal', (req, res) => {
-  try { res.json(digitAnalyzer.getLastSignal(req.params.symbol) || { message: 'No signal yet' }); } 
+  try { res.json(digitAnalyzer.getLastSignal(req.params.symbol) || { message: 'No signal yet' }); }
   catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ============================================================
+// 6. [FEATURE-MANUAL-TRADE] Manual over/under — single-shot fire
+// ============================================================
+// Stateless from the server's perspective. Fires ONE digit contract
+// via contractService and returns immediately. Session tracking
+// (PnL, TP/SL, recovery, trade resolution) is managed client-side by
+// public/js/manualTrade.js.
+//
+// The contract is NOT persisted to BotRun — manual trades don't pollute
+// bot analytics. They still appear in Positions and History via the
+// broker's normal contract update path.
+//
+// Body: { symbol, side, barrier, stake, ticks }
+//   side:    'OVER' | 'UNDER'
+//   barrier: 0..9
+//   ticks:   duration in ticks (default 1, max 3600)
+//
+// Returns: { success: true, contractId, entryPrice, side, barrier, stake, ticks }
+//       or { success: false, error }
+router.post('/bots/manual/trade', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const symbol = body.symbol;
+    const sideRaw = String(body.side || '').toUpperCase();
+    const barrierNum = Number(body.barrier);
+    const stakeNum = Number(body.stake);
+    const ticksNum = Math.max(1, Math.min(3600, Math.floor(Number(body.ticks) || 1)));
+
+    // ── Validate ──
+    if (!symbol || typeof symbol !== 'string') {
+      return res.status(400).json({ success: false, error: 'Missing symbol' });
+    }
+    if (sideRaw !== 'OVER' && sideRaw !== 'UNDER') {
+      return res.status(400).json({ success: false, error: 'side must be OVER or UNDER' });
+    }
+    if (!Number.isInteger(barrierNum) || barrierNum < 0 || barrierNum > 9) {
+      return res.status(400).json({ success: false, error: 'barrier must be integer 0-9' });
+    }
+    // OVER 9 / UNDER 0 have zero winning digits — impossible to win
+    if (sideRaw === 'OVER' && barrierNum >= 9) {
+      return res.status(400).json({ success: false, error: 'OVER 9 has no winning digits' });
+    }
+    if (sideRaw === 'UNDER' && barrierNum <= 0) {
+      return res.status(400).json({ success: false, error: 'UNDER 0 has no winning digits' });
+    }
+    if (!Number.isFinite(stakeNum) || stakeNum < 0.35) {
+      return res.status(400).json({ success: false, error: 'stake must be >= 0.35' });
+    }
+
+    const contractType = sideRaw === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+
+    // ── Place contract ──
+    const result = await contractService.placeContract({
+      symbol,
+      contractType,
+      barrier: barrierNum,
+      stake: stakeNum,
+      duration: ticksNum,
+      durationUnit: 't',
+      strategy: 'manual_over_under',
+      regimeCode: 'NEUTRAL',
+      entryThesis: {
+        botId: 'manual_over_under',
+        instanceId: 'manual-' + Date.now(),
+        reasons: [`MANUAL ${sideRaw} ${barrierNum} @ $${stakeNum} · ${ticksNum}t`],
+        flip: 'NORMAL',
+        session: null,
+      },
+    });
+
+    logger.info(
+      `[ManualTrade] ${sideRaw} ${barrierNum} @ $${stakeNum} × ${ticksNum}t on ${symbol} → ${result.contractId}`
+    );
+
+    return res.json({
+      success: true,
+      contractId: String(result.contractId),
+      entryPrice: result.entryPrice != null ? result.entryPrice : null,
+      side: sideRaw,
+      barrier: barrierNum,
+      stake: stakeNum,
+      ticks: ticksNum,
+    });
+  } catch (err) {
+    logger.error('[ManualTrade] fire failed:', err.message);
+    return res.status(400).json({ success: false, error: err.message });
+  }
 });
 
 module.exports = router;
