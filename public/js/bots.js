@@ -15,31 +15,17 @@
 // [FIX-COMPOUND-UI] Compound stake — grouped config section, status line
 //   with growth/reset counters, progress bar toward reset.
 //
-// [FIX-SHADOW-PHASE-UI] **Real-shadow-phase display.**
-//
-//   Gated shadow mode now fires REAL trades at shadowStake ($0.35) for
-//   validation, then fires real trades at normal stake once the gate is
-//   met. This UI reflects that dual-phase behavior:
-//
-//     Running card shadow section states:
-//       • SHADOW PHASE (accumulating) — "2/3 wins → next fire $0.35"
-//       • GATE MET (ready to fire real) — "3/3 wins → next fire $<stake>"
-//       • REAL MODE (post-win) — "Direct trading, real losses trigger re-shadow"
-//       • OBSERVATIONAL — unchanged (observing without gating)
-//
-//     Runs table stake cell shows:
-//       • $0.35 [S]  → shadow-phase validation trade
-//       • $<stake>   → real signal execution
-//
-//     Progress bar tracks consecutiveShadowWins / currentGate, fills green
-//     at 100%. `next fire` stake computed from the current state.
+// [FIX-SHADOW-PHASE-UI] Real-shadow-phase display.
 //
 // [FIX-FORCE-REAL-UI] Manual "Force Real" button on gated-shadow cards.
-//   Clicking it asks the server to fire the next ENTER signal as a REAL
-//   trade at full stake (bypassing the shadow gate for that single fire).
-//   The resulting trade behaves like any real trade: WIN → real mode,
-//   LOSS → gate tightens +1. Button only shown when the instance is in
-//   gated shadow mode.
+//
+// [FEATURE-TICKS-UI] durationTicks field rendered as a button-group
+//   widget (1t / 2t / 3t / 5t / 10t + custom). Submitted identically
+//   under name="durationTicks" so server-side code is unchanged.
+//
+// [FEATURE-RECOVERY-UI] Threshold Switch Recovery config section,
+//   running-card status line, and "Rec" column in the runs table.
+//   Sub-fields collapse when recoveryEnabled is unchecked.
 
 'use strict';
 
@@ -59,6 +45,17 @@
     'compoundStopAfterWins',
     'compoundResetAfterWins',
   ];
+  const TICKS_FIELDS = ['durationTicks'];
+  const RECOVERY_FIELDS = [
+    'recoveryEnabled',
+    'recoveryLossesThreshold',
+    'recoveryStake',
+    'recoveryBarrier',
+    'recoverySide',
+    'recoveryTrades',
+  ];
+
+  const TICK_PRESETS = [1, 2, 3, 5, 10];
 
   // ============================================================
   // 1. FETCHERS
@@ -158,6 +155,9 @@
   }
 
   function buildField(key, val, extras) {
+    // [FEATURE-TICKS-UI] Special renderer for durationTicks
+    if (key === 'durationTicks') return buildTicksField(val);
+
     const extrasAttr = extras
       ? Object.entries(extras).map(([k, v]) => `${k}="${v}"`).join(' ')
       : '';
@@ -183,6 +183,28 @@
     </div>`;
   }
 
+  // [FEATURE-TICKS-UI] Button-group widget, submits under name="durationTicks"
+  function buildTicksField(val) {
+    const cur = Number(val) || 5;
+    const isPreset = TICK_PRESETS.indexOf(cur) >= 0;
+    const buttons = TICK_PRESETS.map(t => {
+      const active = t === cur ? 'btn-primary' : 'btn-outline-primary';
+      return `<button type="button" class="btn btn-sm ${active}" data-ticks-value="${t}">${t}t</button>`;
+    }).join('');
+    return `<div class="col-12 col-md-6">
+      <label class="form-label small text-muted mb-1">
+        <i class="fas fa-clock me-1"></i>Ticks (duration)
+      </label>
+      <div class="d-flex gap-2 align-items-center">
+        <div class="btn-group btn-group-sm" data-ticks-group="durationTicks">${buttons}</div>
+        <input class="form-control form-control-sm" name="durationTicks" type="number"
+               min="1" max="3600" step="1" value="${cur}" style="max-width:80px;"
+               title="Custom tick duration">
+        <span class="small text-muted">t</span>
+      </div>
+    </div>`;
+  }
+
   function selectBot(botId) {
     _selectedBot = _bots.find(b => b.id === botId);
     if (!_selectedBot) { alert('Bot not found'); return; }
@@ -198,18 +220,72 @@
       const compoundEntries = [];
       const shadowEntries = [];
       const flipEntries = [];
+      const ticksEntries = [];
+      const recoveryEntries = [];
       const mainEntries = [];
       for (const [key, val] of Object.entries(cfg)) {
         if (val === null || val === undefined) continue;
         if (COMPOUND_FIELDS.indexOf(key) >= 0) compoundEntries.push([key, val]);
         else if (SHADOW_FIELDS.indexOf(key) >= 0) shadowEntries.push([key, val]);
         else if (FLIP_FIELDS.indexOf(key) >= 0) flipEntries.push([key, val]);
+        else if (TICKS_FIELDS.indexOf(key) >= 0) ticksEntries.push([key, val]);
+        else if (RECOVERY_FIELDS.indexOf(key) >= 0) recoveryEntries.push([key, val]);
         else mainEntries.push([key, val]);
       }
 
-      let html = mainEntries.map(([key, val]) => buildField(key, val)).join('');
+      let html = '';
 
-      // Compound group
+      // ── Ticks widget first (most prominent) ──
+      if (ticksEntries.length > 0) {
+        html += ticksEntries.map(([key, val]) => buildField(key, val)).join('');
+      }
+
+      // ── Main fields ──
+      html += mainEntries.map(([key, val]) => buildField(key, val)).join('');
+
+      // ── Recovery group ──
+      if (recoveryEntries.length > 0) {
+        html += `<div class="col-12 mt-3 mb-1">
+          <hr class="mt-1 mb-2"/>
+          <div class="small fw-bold text-uppercase text-muted" style="letter-spacing:0.05em;">
+            <i class="fas fa-redo me-1"></i> Threshold Switch Recovery
+          </div>
+          <div class="small text-muted mb-2">
+            After <strong>N consecutive losses</strong>, switches to an alternate side + barrier + stake
+            for a fixed number of trades, then resets to base. Off by default.
+            <br><em>⚠️ Mutually exclusive with compound stake — enabling both will refuse to start.</em>
+          </div>
+        </div>`;
+
+        // recoveryEnabled checkbox first
+        const enabledEntry = recoveryEntries.find(([k]) => k === 'recoveryEnabled');
+        const subEntries = recoveryEntries.filter(([k]) => k !== 'recoveryEnabled');
+        const enabledVal = enabledEntry ? enabledEntry[1] : false;
+        const subId = `recoverySubFields_${_selectedBot.id}`;
+
+        html += `<div class="col-6 col-md-4">
+          <div class="form-check mt-3">
+            <input class="form-check-input" type="checkbox" name="recoveryEnabled"
+                   id="botfield_recoveryEnabled" ${enabledVal ? 'checked' : ''}>
+            <label class="form-check-label small" for="botfield_recoveryEnabled">recoveryEnabled</label>
+          </div>
+        </div>`;
+
+        html += `<div class="col-12 mt-2" id="${subId}" style="${enabledVal ? '' : 'display:none;'}">
+          <div class="row g-2">
+            ${subEntries.map(([key, val]) => {
+              let extras = null;
+              if (key === 'recoveryLossesThreshold') extras = { min: 1, max: 20, step: 1 };
+              if (key === 'recoveryStake') extras = { min: 0.01, step: 0.01 };
+              if (key === 'recoveryBarrier') extras = { min: 0, max: 9, step: 1 };
+              if (key === 'recoveryTrades') extras = { min: 1, max: 10, step: 1 };
+              return buildField(key, val, extras);
+            }).join('')}
+          </div>
+        </div>`;
+      }
+
+      // ── Compound group ──
       if (compoundEntries.length > 0) {
         html += `<div class="col-12 mt-3 mb-1">
           <hr class="mt-1 mb-2"/>
@@ -220,6 +296,7 @@
             Grows stake on consecutive wins, resets periodically. Base = the <code>stake</code> field above.
             <br><strong>Off by default.</strong> Applies only when <code>compoundEnabled</code> is checked.
             Restarts of the bot reset the counter and current stake back to base.
+            <br><em>⚠️ Mutually exclusive with recovery — both override stake on win/loss.</em>
           </div>
         </div>`;
         for (const [key, val] of compoundEntries) {
@@ -233,7 +310,7 @@
         }
       }
 
-      // Shadow group
+      // ── Shadow group ──
       if (shadowEntries.length > 0) {
         html += `<div class="col-12 mt-3 mb-1">
           <hr class="mt-1 mb-2"/>
@@ -256,7 +333,7 @@
         }).join('');
       }
 
-      // Flip group
+      // ── Flip group ──
       if (flipEntries.length > 0) {
         html += `<div class="col-12 mt-3 mb-1">
           <hr class="mt-1 mb-2"/>
@@ -272,7 +349,50 @@
       }
 
       fields.innerHTML = html;
+
+      // ── [FEATURE-TICKS-UI] Wire tick buttons ──
+      const tickInput = fields.querySelector('input[name="durationTicks"]');
+      if (tickInput) {
+        const btnGroup = fields.querySelector('[data-ticks-group="durationTicks"]');
+        if (btnGroup) {
+          btnGroup.querySelectorAll('button[data-ticks-value]').forEach(btn => {
+            btn.addEventListener('click', () => {
+              tickInput.value = btn.dataset.ticksValue;
+              btnGroup.querySelectorAll('button[data-ticks-value]').forEach(b => {
+                b.classList.remove('btn-primary');
+                b.classList.add('btn-outline-primary');
+              });
+              btn.classList.remove('btn-outline-primary');
+              btn.classList.add('btn-primary');
+            });
+          });
+          // sync active state when user types a custom value
+          tickInput.addEventListener('input', () => {
+            const v = Number(tickInput.value);
+            btnGroup.querySelectorAll('button[data-ticks-value]').forEach(b => {
+              const match = Number(b.dataset.ticksValue) === v;
+              b.classList.toggle('btn-primary', match);
+              b.classList.toggle('btn-outline-primary', !match);
+            });
+          });
+        }
+      }
+
+      // ── [FEATURE-RECOVERY-UI] Wire recoveryEnabled toggle ──
+      const recEnabledCheckbox = fields.querySelector('input[name="recoveryEnabled"]');
+      if (recEnabledCheckbox) {
+        const subId = `recoverySubFields_${_selectedBot.id}`;
+        const subFields = document.getElementById(subId);
+        if (subFields) {
+          const toggle = () => {
+            subFields.style.display = recEnabledCheckbox.checked ? '' : 'none';
+          };
+          recEnabledCheckbox.addEventListener('change', toggle);
+          toggle();
+        }
+      }
     }
+
     if (form) { form.style.display = 'block'; form.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
   }
 
@@ -287,17 +407,28 @@
     return !!(inst && inst.compound && inst.compound.enabled);
   }
 
+  function hasRecovery(inst) {
+    return !!(inst && inst.recovery && inst.recovery.enabled);
+  }
+
   // [FIX-SHADOW-PHASE-UI] Resolve the stake that the NEXT fire will use.
-  // Gated + accumulating → shadowStake
-  // Gated + gate met or post-win → real stake (compound or config)
-  // Observational / off → real stake
+  // Recovery takes precedence over compound when both would be active
+  // (mutually exclusive at start, but defensive).
   function nextFireStake(inst) {
     const shadow = inst.shadow;
     const compound = inst.compound;
+    const recovery = inst.recovery;
     const cfg = inst.config || {};
-    const realStake = compound && compound.enabled
-      ? Number(compound.currentStake)
-      : (Number(cfg.stake) || 1);
+
+    let realStake;
+    if (recovery && recovery.enabled && recovery.inRecovery) {
+      realStake = Number(recovery.currentStake);
+    } else if (compound && compound.enabled) {
+      realStake = Number(compound.currentStake);
+    } else {
+      realStake = Number(cfg.stake) || 1;
+    }
+
     if (!shadow || shadow.mode !== 'gated') return realStake;
     if (shadow.shadowRequired && (shadow.consecutiveShadowWins || 0) < (shadow.currentGate || 0)) {
       return Number(cfg.shadowStake) || 0.35;
@@ -306,7 +437,7 @@
   }
 
   // ─────────────────────────────────────────────────────────────
-  //  Shadow rendering — state-aware
+  //  Shadow rendering — state-aware (unchanged)
   // ─────────────────────────────────────────────────────────────
   function renderShadowBlock(inst) {
     if (!hasShadow(inst)) return { badge: '', detail: '', sequence: '', progress: '' };
@@ -318,7 +449,7 @@
     const shadowStake = Number(inst.config && inst.config.shadowStake) || 0.35;
     const realStake = nextFireStake(inst);
 
-    // Observational mode — unchanged rendering from before
+    // Observational mode — unchanged rendering
     if (shadow.mode === 'observational') {
       const badge = `<span class="badge bg-secondary ms-1" title="Observing real outcomes without gating">OBS</span>`;
       const detail = `<div class="small text-muted mt-1" style="font-size:0.72rem;">
@@ -331,7 +462,7 @@
     // Gated mode — three sub-states
     const gateMet = gate > 0 && wins >= gate;
 
-    // State A: post-win real mode (shadowRequired = false)
+    // State A: post-win real mode
     if (shadow.shadowRequired === false) {
       const badge = `<span class="badge bg-success ms-1" title="Real wins continue directly; only a real loss triggers re-shadow">REAL</span>`;
       const detail = `<div class="small text-success mt-1" style="font-size:0.72rem;">
@@ -341,7 +472,7 @@
       return { badge, detail, sequence: renderSequence(shadow.sequence), progress: '' };
     }
 
-    // State B: gate met (ready to fire real)
+    // State B: gate met
     if (gateMet) {
       const badge = `<span class="badge bg-success ms-1" title="Gate met — next fire is a real trade">GATE MET</span>`;
       const detail = `<div class="small text-success mt-1" style="font-size:0.72rem;">
@@ -372,9 +503,6 @@
     </div>`;
   }
 
-  // [FIX-SHADOW-PHASE-UI] Progress bar for gate accumulation.
-  // Hidden in post-win real mode (gate isn't "filling"). Visible while
-  // accumulating or when gate met (shows full green).
   function renderProgressBar(wins, gate, met) {
     if (gate <= 0) return '';
     const pct = Math.min(100, (wins / gate) * 100);
@@ -430,6 +558,44 @@
   }
 
   // ─────────────────────────────────────────────────────────────
+  //  [FEATURE-RECOVERY-UI] Recovery rendering
+  // ─────────────────────────────────────────────────────────────
+  function renderRecoveryBlock(inst) {
+    if (!hasRecovery(inst)) return { detail: '' };
+
+    const r = inst.recovery;
+    const threshold = Number(r.threshold) || 0;
+    const maxTrades = Number(r.maxTrades) || 1;
+    const lossCount = Number(r.lossCount) || 0;
+    const inRecovery = !!r.inRecovery;
+    const tradesInRecovery = Number(r.tradesInRecovery) || 0;
+    const triggerCount = Number(r.triggerCount) || 0;
+    const lossCountBefore = Number(r.lossCountBefore) || 0;
+    const curStake = Number(r.currentStake) || 0;
+    const curBarrier = r.currentBarrier;
+    const curSide = r.currentSide;
+
+    if (inRecovery) {
+      const step = tradesInRecovery + 1;
+      const detail = `<div class="small mt-1" style="font-size:0.72rem; color:#d97706;">
+        <i class="fas fa-redo me-1"></i>
+        <strong>RECOVERY ${step}/${maxTrades}</strong> ·
+        <strong>${curSide} ${curBarrier}</strong> @ <strong>$${curStake.toFixed(2)}</strong> ·
+        triggered ${triggerCount}×${lossCountBefore > 0 ? ` · ${lossCountBefore}L before switch` : ''}
+      </div>`;
+      return { detail };
+    }
+
+    const remaining = Math.max(0, threshold - lossCount);
+    const triggeredNote = triggerCount > 0 ? ` · ${triggerCount}× triggered` : '';
+    const detail = `<div class="small mt-1" style="font-size:0.72rem; color:#6b7280;">
+      <i class="fas fa-shield-halved me-1"></i>
+      Recovery armed · ${lossCount}/${threshold} losses → ${remaining} to switch${triggeredNote}
+    </div>`;
+    return { detail };
+  }
+
+  // ─────────────────────────────────────────────────────────────
   //  Running bot card
   // ─────────────────────────────────────────────────────────────
   function renderRunningBots() {
@@ -446,6 +612,7 @@
       const trail = Number(cfg.trailingDrawdownPct) || 0;
       const maxLoss = Number(cfg.stopAfterLosses) || 0;
       const peak = Number(s.peakPnl) || 0;
+      const ticks = Number(cfg.durationTicks) || null;
       const riskLine = [
         tp > 0 ? `TP +$${tp}` : null,
         sl > 0 ? `SL -$${sl}` : null,
@@ -472,16 +639,12 @@
            </div>`
         : '';
 
-      // Shadow block (state-aware)
+      // Shadow + compound + recovery blocks
       const shadowBlock = renderShadowBlock(inst);
-
-      // Compound block
       const compoundBlock = renderCompoundBlock(inst);
+      const recoveryBlock = renderRecoveryBlock(inst);
 
       // [FIX-FORCE-REAL-UI] Manual override button — only on gated-shadow cards.
-      // Fires the next ENTER signal as a REAL trade at full stake, bypassing
-      // the gate for that single fire. Trade close behaves normally:
-      // WIN → real mode; LOSS → gate tightens +1.
       const showForceReal = !!(inst.shadow && inst.shadow.mode === 'gated');
       const forceRealBtn = showForceReal
         ? `<button class="btn btn-sm btn-warning w-100" data-force-real="${inst.instanceId}"
@@ -490,11 +653,15 @@
            </button>`
         : '';
 
+      const ticksBadge = ticks
+        ? `<span class="badge bg-info text-dark ms-1" title="Tick duration">${ticks}t</span>`
+        : '';
+
       return `<div class="card mb-2" style="border-left:3px solid #00b894;">
         <div class="card-body p-3">
           <div class="d-flex justify-content-between align-items-start">
             <div style="flex:1;">
-              <h6 class="mb-1">${inst.name} ${flipBadge}${shadowBlock.badge} <span class="badge bg-success ms-2">RUNNING</span></h6>
+              <h6 class="mb-1">${inst.name} ${ticksBadge}${flipBadge}${shadowBlock.badge} <span class="badge bg-success ms-2">RUNNING</span></h6>
               <div class="small text-muted">${inst.symbol} · ${inst.instanceId}</div>
               <div class="small mt-1">
                 Runs <strong>${s.runs}</strong> · Entries <strong>${s.entries}</strong> ·
@@ -505,11 +672,12 @@
                 <i class="fas fa-shield-halved me-1"></i>${riskLine || 'no risk limits'}
               </div>
               ${phaseLine}
+              ${recoveryBlock.detail}
+              ${compoundBlock.detail}
+              ${compoundBlock.progress}
               ${shadowBlock.detail}
               ${shadowBlock.progress}
               ${shadowBlock.sequence}
-              ${compoundBlock.detail}
-              ${compoundBlock.progress}
               <div class="small text-muted mt-1 fw-bold" style="font-size:0.75rem;">${inst.lastReason || ''}</div>
             </div>
             <div class="d-flex flex-column gap-1 ms-2" style="flex-shrink:0;">
@@ -531,9 +699,6 @@
       });
     });
 
-    // [FIX-FORCE-REAL-UI] Wire the manual override button.
-    // Server may return 400 if evaluate() was WAIT that cycle or if the bot
-    // is currently mid-cycle — show the reason from the response.
     container.querySelectorAll('button[data-force-real]').forEach(btn => {
       btn.addEventListener('click', async () => {
         const id = btn.dataset.forceReal;
@@ -562,7 +727,7 @@
   }
 
   // ─────────────────────────────────────────────────────────────
-  //  Runs table — [FIX-SHADOW-PHASE-UI] tagged stake cell
+  //  Runs table — [FEATURE-RECOVERY-UI] Rec column added
   // ─────────────────────────────────────────────────────────────
   function renderRuns(runs) {
     const container = document.getElementById('botRunsContainer');
@@ -579,7 +744,7 @@
         ? '<span class="badge bg-warning text-dark">F</span>'
         : '<span class="text-muted small">N</span>';
 
-      // Shadow gate-at-entry indicator (existing)
+      // Shadow gate-at-entry indicator
       let shadowLabel = '<span class="text-muted small">—</span>';
       if (r.shadowEnabled) {
         const gate = Number(r.gateAtEntry) || 0;
@@ -591,7 +756,18 @@
         shadowLabel = `<span class="badge bg-secondary" title="${title}" style="font-size:0.75em;">G${gate}</span>`;
       }
 
-      // [FIX-SHADOW-PHASE-UI] Stake cell — tag shadow-phase trades
+      // [FEATURE-RECOVERY-UI] Recovery-phase indicator
+      let recoveryLabel = '<span class="text-muted small">—</span>';
+      if (r.recoveryPhase) {
+        const step = Number(r.recoveryStep) || null;
+        const triggers = Number(r.recoveryTriggerCount) || 0;
+        const title = `Recovery trade${step ? ` #${step}` : ''} (trigger #${triggers || '?'})`;
+        recoveryLabel = `<span class="badge bg-warning text-dark" title="${title}" style="font-size:0.75em;">R${step || ''}</span>`;
+      } else if (r.recoveryEnabled) {
+        recoveryLabel = '<span class="text-muted small" title="Recovery enabled but this was a normal trade">·</span>';
+      }
+
+      // Stake cell — tag shadow-phase trades
       const stakeNum = Number(r.stake) || 0;
       const isShadowPhase = !!r.shadowPhase;
       const shadowPhaseBadge = isShadowPhase
@@ -606,6 +782,7 @@
         <td>${r.side}</td>
         <td class="text-center">${flipLabel}</td>
         <td class="text-center">${shadowLabel}</td>
+        <td class="text-center">${recoveryLabel}</td>
         <td>${stakeCell}</td>
         <td>${r.multiplier ? r.multiplier + 'x' : (r.duration ? r.duration + 't' : '—')}</td>
         <td>${r.entryPrice ? r.entryPrice.toFixed(5) : '—'}</td>
@@ -618,6 +795,7 @@
       <thead style="position:sticky; top:0; background:#fff; z-index:2;">
         <tr><th>Opened</th><th>Bot</th><th>Symbol</th><th>Side</th><th>Flip</th>
             <th title="Shadow gate at entry">Shadow</th>
+            <th title="Recovery phase at entry (R1 = recovery trade #1)">Rec</th>
             <th title="Stake used · S badge = shadow-phase validation trade">Stake</th>
             <th>Mult</th><th>Entry</th><th>P/L</th><th>Result</th></tr>
       </thead>
@@ -672,11 +850,13 @@
       const runs = await res.json();
       if (!runs || runs.length === 0) { alert('No runs to export.'); return; }
 
-      let csv = 'Date,Bot,Symbol,Type,Stake,ShadowPhase,Entry,PnL,Result,Reason\n';
+      let csv = 'Date,Bot,Symbol,Type,Stake,ShadowPhase,RecoveryPhase,RecoveryStep,Entry,PnL,Result,Reason\n';
       runs.forEach(r => {
         const reason = (r.reasons || []).join(' | ').replace(/,/g, ';');
         const phase = r.shadowPhase ? 'shadow' : 'real';
-        csv += `${new Date(r.openedAt).toISOString()},${r.botId},${r.symbol},${r.side},${r.stake},${phase},${r.entryPrice || ''},${r.pnl || 0},${r.result || 'OPEN'},"${reason}"\n`;
+        const recPhase = r.recoveryPhase ? 'recovery' : 'normal';
+        const recStep = r.recoveryStep != null ? r.recoveryStep : '';
+        csv += `${new Date(r.openedAt).toISOString()},${r.botId},${r.symbol},${r.side},${r.stake},${phase},${recPhase},${recStep},${r.entryPrice || ''},${r.pnl || 0},${r.result || 'OPEN'},"${reason}"\n`;
       });
 
       const blob = new Blob([csv], { type: 'text/csv' });
