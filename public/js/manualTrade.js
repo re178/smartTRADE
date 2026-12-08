@@ -1,606 +1,879 @@
 // public/js/manualTrade.js
-// Manual Over/Under trader — Deriv-style digit UI.
+// Manual Over/Under — pick digit → pick side → Execute.
 //
-// Consumes the existing 'digitUpdate' WebSocket message (dispatched by
-// live.js → window.onDigitUpdate). Renders the digit histogram with
-// per-bar heights from digitFreqPct, colours winning digits green for
-// the current (side, barrier), and animates a sweeping cursor over
-// digits 0-9 that locks on click.
+// [LIVE-CURSOR] A green circle slides along a track BELOW the digits,
+//   landing on the digit that just appeared. Pulses on each move.
+//   Leaves a fading trail so you can see the recent path.
 //
-// Submits to /api/bots/threshold_switch_recovery/start so every manual
-// session runs through the same _execute() / recovery / TP-SL / runs
-// pipeline as any other bot.
-//
-// Requires (added in index.html):
-//   <div id="manualTradeContainer"></div>
+// Everything else unchanged from previous version:
+//   • Digit cards (clickable, OVER%/UNDER%)
+//   • Flash the new digit
+//   • Last: badge
+//   • Live tick stream strip
+//   • OVER/UNDER side selection
+//   • Execute button (recovery-aware)
+//   • Auto mode (sweep + fire on target)
+//   • Session PnL / TP / SL / recovery tracking
 
 'use strict';
 
 (function () {
-  // ────────────────────────────────────────────────────────────
-  //  State
-  // ────────────────────────────────────────────────────────────
-  const S = {
-    // base trade
+  // ──────────────────────────────────────────────────────────
+  //  Config + session
+  // ──────────────────────────────────────────────────────────
+  const C = {
     symbol: '1HZ100V',
-    side: 'OVER',
-    barrier: 6,
     stake: 1,
     ticks: 1,
     tp: 5,
     sl: 5,
-    maxStake: 50,
-
-    // recovery (threshold switch)
     recoveryEnabled: true,
-    recoveryLossesThreshold: 2,
-    recoveryStake: 4,
-    recoveryBarrier: 4,
+    recoveryThreshold: 2,
     recoverySide: 'UNDER',
-    recoveryTrades: 1,
+    recoveryBarrier: 4,
+    recoveryStake: 4,
+  };
 
-    // live
+  const S = {
+    selectedBarrier: 6,
+    selectedSide: 'OVER',
     view: null,
-    cursorPos: 0,
-    cursorDir: 1,
-    cursorLocked: false,
-    sweepTimer: null,
-    starting: false,
+    lastDigit: null,
+    lastDigitAt: 0,
+    lastArrow: 'flat',
+    tickHistory: [],
+    // session
+    trades: [],
+    sessionPnl: 0,
+    consecutiveLosses: 0,
+    recoveryPending: false,
+    stopped: false,
+    stopReason: null,
+    firing: false,
+    // auto
+    autoMode: false,
+    cursorPos: -1,
+    autoTimer: null,
+    autoDwellTimer: null,
+    // live cursor trail
+    lastCursorLeft: null,
   };
 
-  const SWEEP_MS = 140;
+  const SYMBOLS = ['1HZ10V','1HZ25V','1HZ50V','1HZ75V','1HZ100V','1HZ150V','1HZ250V','R_10','R_25','R_50','R_75','R_100'];
   const TICK_PRESETS = [1, 2, 3, 5, 10];
+  const POLL_MS = 800;
+  const AUTO_STEP_MS = 180;
+  const AUTO_DWELL_MS = 250;
+  const TICK_HISTORY_MAX = 20;
+  const TRAIL_MAX = 8;
 
-  const SYMBOLS = [
-    '1HZ10V', '1HZ25V', '1HZ50V', '1HZ75V', '1HZ100V', '1HZ150V', '1HZ250V',
-    'R_10', 'R_25', 'R_50', 'R_75', 'R_100',
-  ];
-
-  // ────────────────────────────────────────────────────────────
-  //  Install digitUpdate handler (chained with any existing handler)
-  // ────────────────────────────────────────────────────────────
-  const _prevOnDigitUpdate = window.onDigitUpdate;
-  window.onDigitUpdate = function (data) {
-    if (typeof _prevOnDigitUpdate === 'function') {
-      try { _prevOnDigitUpdate(data); } catch (_) {}
-    }
-    if (!data || !data.symbol) return;
-    if (String(data.symbol).toUpperCase() !== String(S.symbol).toUpperCase()) return;
-    S.view = data;
-    if (document.getElementById('mtRoot')) renderLive(data);
-  };
-
-  // ────────────────────────────────────────────────────────────
-  //  Helpers
-  // ────────────────────────────────────────────────────────────
-  function winningDigits(side, barrier) {
-    const set = new Set();
-    if (side === 'OVER') {
-      for (let d = Number(barrier) + 1; d <= 9; d++) set.add(d);
-    } else {
-      for (let d = 0; d < Number(barrier); d++) set.add(d);
-    }
-    return set;
-  }
-
-  function isConfigValid() {
-    if (S.side === 'OVER' && S.barrier >= 9) return false;
-    if (S.side === 'UNDER' && S.barrier <= 0) return false;
-    if (!Number.isFinite(S.barrier) || S.barrier < 0 || S.barrier > 9) return false;
-    if (!Number.isFinite(S.stake) || S.stake < 0.35) return false;
-    if (!Number.isFinite(S.ticks) || S.ticks < 1) return false;
-    return true;
-  }
-
-  function winPctFromView(view, side, barrier) {
-    if (!view || !Array.isArray(view.digitFreq) || !view.sampleSize) return { pct: 0, count: 0, total: 0 };
-    const total = Number(view.sampleSize) || 0;
-    const winning = winningDigits(side, barrier);
-    let cnt = 0;
-    for (const d of winning) cnt += Number(view.digitFreq[d] || 0);
-    return {
-      pct: total > 0 ? (cnt / total) * 100 : 0,
-      count: cnt,
-      total,
-    };
-  }
+  let pollTimer = null;
 
   function $(id) { return document.getElementById(id); }
 
-  // ────────────────────────────────────────────────────────────
-  //  Sweep
-  // ────────────────────────────────────────────────────────────
-  function startSweep() {
-    stopSweep();
-    S.cursorLocked = false;
-    S.sweepTimer = setInterval(() => {
-      if (S.cursorPos >= 9) S.cursorDir = -1;
-      else if (S.cursorPos <= 0) S.cursorDir = 1;
-      S.cursorPos += S.cursorDir;
-      S.barrier = S.cursorPos;
-      const inp = $('mtBarrier');
-      if (inp) inp.value = S.barrier;
-      if (S.view) renderLive(S.view);
-    }, SWEEP_MS);
+  // ──────────────────────────────────────────────────────────
+  //  Digit update (chained)
+  // ──────────────────────────────────────────────────────────
+  const _prev = window.onDigitUpdate;
+  window.onDigitUpdate = function (data) {
+    if (typeof _prev === 'function') { try { _prev(data); } catch (_) {} }
+    if (!data || !data.symbol) return;
+    if (String(data.symbol).toUpperCase() !== String(C.symbol).toUpperCase()) return;
+
+    S.view = data;
+
+    // Detect new tick
+    const incomingDigit = Number(data.currentDigit);
+    const incomingArrow = data.arrow || 'flat';
+    let newTick = false;
+
+    if (Number.isFinite(incomingDigit)) {
+      const isNew =
+        S.lastDigit === null ||
+        incomingDigit !== S.lastDigit ||
+        (data.tickAgeMs != null && data.tickAgeMs < 500);
+
+      if (isNew && (Date.now() - S.lastDigitAt) > 200) {
+        S.lastDigit = incomingDigit;
+        S.lastDigitAt = Date.now();
+        S.lastArrow = incomingArrow;
+        S.tickHistory.unshift({ digit: incomingDigit, arrow: incomingArrow, at: Date.now() });
+        if (S.tickHistory.length > TICK_HISTORY_MAX) S.tickHistory.pop();
+        newTick = true;
+      }
+    }
+
+    // Render — always refresh %s; on new tick also animate
+    if ($('mtRoot')) {
+      renderDigits();
+      renderSide();
+      renderExecute();
+      renderStatus();
+
+      if (newTick) {
+        flashDigit(S.lastDigit);            // pulse the digit card
+        moveCursorTo(S.lastDigit);          // slide the cursor
+        renderLastTick();                   // header badge
+        renderTickHistory();                // stream strip
+      }
+    }
+  };
+
+  // ──────────────────────────────────────────────────────────
+  //  Stats
+  // ──────────────────────────────────────────────────────────
+  function pctOver(view, b) {
+    if (!view || !view.digitFreq || !view.sampleSize || b >= 9) return 0;
+    let c = 0; for (let d = b + 1; d <= 9; d++) c += Number(view.digitFreq[d] || 0);
+    return (c / view.sampleSize) * 100;
   }
-  function stopSweep() {
-    if (S.sweepTimer) { clearInterval(S.sweepTimer); S.sweepTimer = null; }
+  function pctUnder(view, b) {
+    if (!view || !view.digitFreq || !view.sampleSize || b <= 0) return 0;
+    let c = 0; for (let d = 0; d < b; d++) c += Number(view.digitFreq[d] || 0);
+    return (c / view.sampleSize) * 100;
+  }
+  function digitPct(view, d) {
+    if (!view || !view.digitFreqPct) return 0;
+    return Number(view.digitFreqPct[d] || 0);
+  }
+  function colorPct(p) {
+    if (p >= 65) return '#0a7c3f';
+    if (p >= 50) return '#15803d';
+    if (p >= 35) return '#6b7280';
+    return '#b91c1c';
+  }
+  function arrowGlyph(a) { return a === 'up' ? '↑' : a === 'down' ? '↓' : '·'; }
+  function arrowColor(a) { return a === 'up' ? '#10b981' : a === 'down' ? '#ef4444' : '#94a3b8'; }
+
+  function effectiveConfig() {
+    if (S.recoveryPending && C.recoveryEnabled) {
+      return { side: C.recoverySide, barrier: C.recoveryBarrier, stake: C.recoveryStake, isRecovery: true };
+    }
+    return { side: S.selectedSide, barrier: S.selectedBarrier, stake: C.stake, isRecovery: false };
   }
 
-  // ────────────────────────────────────────────────────────────
-  //  Render — full shell (structure + inputs)
-  // ────────────────────────────────────────────────────────────
+  // ──────────────────────────────────────────────────────────
+  //  Shell
+  // ──────────────────────────────────────────────────────────
   function renderShell() {
-    const root = document.getElementById('mtRoot');
+    const root = $('mtRoot');
     if (!root) return;
-
     root.innerHTML = `
       <div class="card shadow-sm mb-3">
         <div class="card-body p-3">
 
           <!-- Header -->
-          <div class="d-flex justify-content-between align-items-center mb-2">
-            <h5 class="mb-0">
-              <i class="fas fa-hand-pointer me-1 text-primary"></i>
-              Manual Over / Under
-            </h5>
-            <span class="badge bg-secondary" id="mtFeedBadge">feed —</span>
+          <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+            <h5 class="mb-0"><i class="fas fa-hand-pointer me-1 text-primary"></i>Manual Over / Under</h5>
+            <div class="d-flex gap-2 align-items-center">
+              <span id="mtLastTickBadge" class="badge bg-light text-dark"
+                    style="font-size:0.9rem; padding:6px 12px; border:1px solid #dee2e6;">
+                Last: —
+              </span>
+              <button class="btn btn-sm btn-outline-primary" id="mtAutoBtn">
+                <i class="fas fa-magic"></i> Auto: OFF
+              </button>
+              <button class="btn btn-sm btn-outline-secondary" id="mtResetBtn">
+                <i class="fas fa-redo"></i> Reset
+              </button>
+            </div>
           </div>
 
-          <!-- Row 1: symbol / side / ticks -->
-          <div class="row g-2 mb-3">
-            <div class="col-md-4">
-              <label class="form-label small text-muted mb-1">Volatility Index</label>
+          <!-- Config -->
+          <div class="row g-2 mb-3 p-2" style="background:#f8f9fa; border-radius:8px;">
+            <div class="col-6 col-md-2">
+              <label class="form-label small text-muted mb-1">Symbol</label>
               <select class="form-select form-select-sm" id="mtSymbol">
-                ${SYMBOLS.map(s => `<option value="${s}" ${s === S.symbol ? 'selected' : ''}>${s}</option>`).join('')}
+                ${SYMBOLS.map(s => `<option ${s === C.symbol ? 'selected' : ''}>${s}</option>`).join('')}
               </select>
             </div>
-            <div class="col-md-3">
-              <label class="form-label small text-muted mb-1">Side</label>
-              <select class="form-select form-select-sm" id="mtSide">
-                <option value="OVER"  ${S.side === 'OVER'  ? 'selected' : ''}>OVER</option>
-                <option value="UNDER" ${S.side === 'UNDER' ? 'selected' : ''}>UNDER</option>
-              </select>
+            <div class="col-6 col-md-2">
+              <label class="form-label small text-muted mb-1">Stake ($)</label>
+              <input class="form-control form-control-sm" id="mtStake" type="number" min="0.35" step="0.01" value="${C.stake}">
             </div>
-            <div class="col-md-5">
-              <label class="form-label small text-muted mb-1">
-                <i class="fas fa-clock me-1"></i>Ticks
-              </label>
-              <div class="d-flex gap-2 align-items-center">
-                <div class="btn-group btn-group-sm" id="mtTicksGroup">
-                  ${TICK_PRESETS.map(t => `
-                    <button type="button"
-                            class="btn ${t === S.ticks ? 'btn-primary' : 'btn-outline-primary'}"
-                            data-ticks="${t}">${t}t</button>
-                  `).join('')}
-                </div>
-                <input type="number" class="form-control form-control-sm" id="mtTicksCustom"
-                       min="1" max="3600" step="1"
-                       value="${TICK_PRESETS.indexOf(S.ticks) === -1 ? S.ticks : ''}"
-                       placeholder="Nt" style="max-width:70px;">
-                <span class="small text-muted">t</span>
+            <div class="col-6 col-md-3">
+              <label class="form-label small text-muted mb-1">Ticks</label>
+              <div class="btn-group btn-group-sm w-100" id="mtTicksGroup">
+                ${TICK_PRESETS.map(t => `
+                  <button class="btn ${t === C.ticks ? 'btn-primary' : 'btn-outline-primary'}" data-ticks="${t}">${t}t</button>
+                `).join('')}
               </div>
             </div>
-          </div>
-
-          <!-- Histogram -->
-          <div class="d-flex justify-content-between align-items-center mb-1">
-            <div class="small text-muted">
-              <i class="fas fa-chart-bar me-1"></i>Digit distribution
-              <span id="mtSampleLabel"></span>
+            <div class="col-6 col-md-2">
+              <label class="form-label small text-muted mb-1">TP ($)</label>
+              <input class="form-control form-control-sm" id="mtTp" type="number" min="0" step="0.01" value="${C.tp}">
             </div>
-            <div class="small fw-bold" id="mtWinLabel">—</div>
-          </div>
-          <div id="mtDigitBars"
-               class="d-flex gap-1 align-items-stretch p-2"
-               style="background:#f8f9fa; border-radius:8px; min-height:140px; overflow:hidden;">
-            <div class="text-muted small w-100 text-center py-5">Waiting for ticks…</div>
-          </div>
-          <div class="small text-muted text-center mt-1 mb-2">
-            Click a digit to lock the barrier · <strong>Sweep</strong> auto-animates
-          </div>
-
-          <hr class="my-2"/>
-
-          <!-- Base config -->
-          <div class="row g-2 mb-2">
-            <div class="col-6 col-md-3">
-              <label class="form-label small text-muted mb-1">Barrier (0–9)</label>
-              <input type="number" class="form-control form-control-sm" id="mtBarrier"
-                     min="0" max="9" step="1" value="${S.barrier}">
-            </div>
-            <div class="col-6 col-md-3">
-              <label class="form-label small text-muted mb-1">Stake ($)</label>
-              <input type="number" class="form-control form-control-sm" id="mtStake"
-                     min="0.35" step="0.01" value="${S.stake}">
-            </div>
-            <div class="col-6 col-md-3">
-              <label class="form-label small text-muted mb-1">Take Profit ($)</label>
-              <input type="number" class="form-control form-control-sm" id="mtTp"
-                     min="0" step="0.01" value="${S.tp}">
-            </div>
-            <div class="col-6 col-md-3">
-              <label class="form-label small text-muted mb-1">Stop Loss ($)</label>
-              <input type="number" class="form-control form-control-sm" id="mtSl"
-                     min="0" step="0.01" value="${S.sl}">
+            <div class="col-6 col-md-2">
+              <label class="form-label small text-muted mb-1">SL ($)</label>
+              <input class="form-control form-control-sm" id="mtSl" type="number" min="0" step="0.01" value="${C.sl}">
             </div>
           </div>
 
           <!-- Recovery -->
-          <div class="border rounded p-2 mb-2" style="background:#fffbea;">
-            <div class="form-check form-switch mb-2">
-              <input class="form-check-input" type="checkbox" id="mtRecEnabled" ${S.recoveryEnabled ? 'checked' : ''}>
-              <label class="form-check-label small fw-bold" for="mtRecEnabled">
-                <i class="fas fa-redo me-1"></i>Threshold Switch Recovery
-              </label>
-            </div>
-            <div class="row g-2" id="mtRecFields" style="${S.recoveryEnabled ? '' : 'display:none;'}">
-              <div class="col-6 col-md-3">
-                <label class="form-label small text-muted mb-1">Trigger after N losses</label>
-                <input type="number" class="form-control form-control-sm" id="mtRecThreshold"
-                       min="1" max="20" step="1" value="${S.recoveryLossesThreshold}">
+          <div class="border rounded p-2 mb-3" style="background:#fffbea;">
+            <div class="row g-2 align-items-center">
+              <div class="col-auto">
+                <div class="form-check form-switch mb-0">
+                  <input class="form-check-input" type="checkbox" id="mtRecEnabled" ${C.recoveryEnabled ? 'checked' : ''}>
+                  <label class="form-check-label small fw-bold" for="mtRecEnabled">
+                    <i class="fas fa-redo me-1"></i>Recovery
+                  </label>
+                </div>
               </div>
-              <div class="col-6 col-md-3">
-                <label class="form-label small text-muted mb-1">Recovery side</label>
+              <div class="col-6 col-md-2">
+                <label class="form-label small text-muted mb-1">After N losses</label>
+                <input class="form-control form-control-sm" id="mtRecThreshold" type="number" min="1" max="10" value="${C.recoveryThreshold}">
+              </div>
+              <div class="col-6 col-md-2">
+                <label class="form-label small text-muted mb-1">Side</label>
                 <select class="form-select form-select-sm" id="mtRecSide">
-                  <option value="OVER"  ${S.recoverySide === 'OVER'  ? 'selected' : ''}>OVER</option>
-                  <option value="UNDER" ${S.recoverySide === 'UNDER' ? 'selected' : ''}>UNDER</option>
+                  <option value="OVER"  ${C.recoverySide === 'OVER'  ? 'selected' : ''}>OVER</option>
+                  <option value="UNDER" ${C.recoverySide === 'UNDER' ? 'selected' : ''}>UNDER</option>
                 </select>
               </div>
-              <div class="col-6 col-md-3">
-                <label class="form-label small text-muted mb-1">Recovery barrier</label>
-                <input type="number" class="form-control form-control-sm" id="mtRecBarrier"
-                       min="0" max="9" step="1" value="${S.recoveryBarrier}">
+              <div class="col-6 col-md-2">
+                <label class="form-label small text-muted mb-1">Barrier</label>
+                <input class="form-control form-control-sm" id="mtRecBarrier" type="number" min="0" max="9" value="${C.recoveryBarrier}">
               </div>
-              <div class="col-6 col-md-3">
-                <label class="form-label small text-muted mb-1">Recovery stake ($)</label>
-                <input type="number" class="form-control form-control-sm" id="mtRecStake"
-                       min="0.35" step="0.01" value="${S.recoveryStake}">
-              </div>
-              <div class="col-6 col-md-3">
-                <label class="form-label small text-muted mb-1">Recovery trades</label>
-                <input type="number" class="form-control form-control-sm" id="mtRecTrades"
-                       min="1" max="10" step="1" value="${S.recoveryTrades}">
+              <div class="col-6 col-md-2">
+                <label class="form-label small text-muted mb-1">Stake ($)</label>
+                <input class="form-control form-control-sm" id="mtRecStake" type="number" min="0.35" step="0.01" value="${C.recoveryStake}">
               </div>
             </div>
           </div>
 
-          <!-- Actions -->
-          <div class="d-flex gap-2 flex-wrap">
-            <button class="btn btn-success" id="mtStartBtn" ${isConfigValid() ? '' : 'disabled'}>
-              <i class="fas fa-play"></i> Start Session
-            </button>
-            <button class="btn btn-outline-warning" id="mtSweepBtn">
-              <i class="fas fa-magic"></i> Sweep Barrier
-            </button>
-            <button class="btn btn-outline-secondary" id="mtResetBtn">
-              <i class="fas fa-redo"></i> Reset
-            </button>
+          <!-- Status -->
+          <div class="d-flex flex-wrap gap-3 align-items-center p-2 mb-3 rounded"
+               style="background:#eff6ff; border:1px solid #bfdbfe; font-size:0.85rem;">
+            <span id="mtStatusPnl"><strong>PnL:</strong> $0.00</span>
+            <span id="mtStatusTrades"><strong>Trades:</strong> 0</span>
+            <span id="mtStatusLosses"><strong>Losses:</strong> 0</span>
+            <span id="mtStatusRecovery"><strong>Recovery:</strong> armed</span>
+            <span id="mtStatusPending" class="text-muted"></span>
+            <span id="mtStopReason" class="fw-bold text-danger"></span>
           </div>
+
+          <!-- STEP 1 -->
+          <div class="mb-2">
+            <div class="fw-bold small text-uppercase text-muted mb-2" style="letter-spacing:0.05em;">
+              <span class="badge bg-primary me-1">1</span>Click a digit to set the barrier
+            </div>
+
+            <!-- Digit strip + cursor track -->
+            <div style="position:relative;">
+              <div id="mtDigitStrip" class="d-flex gap-1 w-100" style="min-height:82px;"></div>
+
+              <!-- Live cursor track -->
+              <div id="mtCursorTrack"
+                   style="position:relative; height:34px; margin-top:6px;">
+                <div style="position:absolute; top:14px; left:0; right:0; height:3px;
+                            background:linear-gradient(90deg,#e2e8f0,#cbd5e1,#e2e8f0);
+                            border-radius:2px;"></div>
+                <div id="mtCursorTrail"
+                     style="position:absolute; top:0; left:0; right:0; height:34px;
+                            pointer-events:none;"></div>
+                <div id="mtLiveCursor"
+                     style="position:absolute; top:1px; left:5%;
+                            width:32px; height:32px;
+                            background:#10b981; border-radius:50%;
+                            box-shadow:0 0 0 3px #fff, 0 0 14px rgba(16,185,129,0.55);
+                            display:flex; align-items:center; justify-content:center;
+                            color:#fff; font-weight:800; font-size:1rem;
+                            transform:translateX(-50%) scale(1);
+                            transition:left 0.35s cubic-bezier(0.34,1.56,0.64,1),
+                                       transform 0.15s ease-out, opacity 0.3s;
+                            opacity:0; z-index:5; pointer-events:none;">
+                  <span id="mtLiveCursorDigit">·</span>
+                </div>
+              </div>
+              <div class="text-muted text-center" style="font-size:0.68rem; margin-top:2px;">
+                ▲ Cursor lands on each digit as it arrives
+              </div>
+            </div>
+          </div>
+
+          <!-- Tick stream -->
+          <div class="mb-3 p-2 rounded" style="background:#f1f5f9; border:1px solid #e2e8f0;">
+            <div class="small text-muted mb-1" style="font-size:0.7rem; text-transform:uppercase; letter-spacing:0.05em;">
+              <i class="fas fa-wave-square me-1"></i>Live tick stream
+              <span class="text-muted fw-normal" style="text-transform:none;">(newest ← left)</span>
+            </div>
+            <div id="mtTickHistory" style="display:flex; gap:4px; flex-wrap:wrap; min-height:32px; align-items:center;">
+              <span class="text-muted small">Waiting for ticks…</span>
+            </div>
+          </div>
+
+          <!-- STEP 2 -->
+          <div class="mb-3">
+            <div class="fw-bold small text-uppercase text-muted mb-2" style="letter-spacing:0.05em;">
+              <span class="badge bg-primary me-1">2</span>Choose OVER or UNDER
+            </div>
+            <div id="mtSideRow" class="d-flex gap-2"></div>
+          </div>
+
+          <!-- STEP 3 -->
+          <div>
+            <div class="fw-bold small text-uppercase text-muted mb-2" style="letter-spacing:0.05em;">
+              <span class="badge bg-primary me-1">3</span>Execute
+            </div>
+            <div id="mtExecuteRow"></div>
+          </div>
+
         </div>
       </div>`;
 
     wireEvents();
-    startSweep();
-    if (S.view) renderLive(S.view);
+    startPolling();
+    if (S.view) {
+      renderDigits(); renderSide(); renderExecute(); renderStatus();
+      renderLastTick(); renderTickHistory();
+      // Reposition cursor to last known digit
+      if (S.lastDigit != null) setTimeout(() => moveCursorTo(S.lastDigit), 100);
+    } else {
+      renderDigitsPlaceholder();
+    }
   }
 
-  // ────────────────────────────────────────────────────────────
-  //  Wire input events
-  // ────────────────────────────────────────────────────────────
   function wireEvents() {
     $('mtSymbol').addEventListener('change', e => {
-      S.symbol = e.target.value;
-      S.view = null;
+      C.symbol = e.target.value;
+      S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
       renderShell();
     });
+    $('mtStake').addEventListener('input', e => { C.stake = Number(e.target.value) || 1; renderExecute(); });
+    $('mtTp').addEventListener('input', e => { C.tp = Number(e.target.value) || 0; });
+    $('mtSl').addEventListener('input', e => { C.sl = Number(e.target.value) || 0; });
+    $('mtRecEnabled').addEventListener('change', e => { C.recoveryEnabled = e.target.checked; renderStatus(); renderExecute(); });
+    $('mtRecThreshold').addEventListener('input', e => { C.recoveryThreshold = Math.max(1, Number(e.target.value) || 2); renderStatus(); });
+    $('mtRecSide').addEventListener('change', e => { C.recoverySide = e.target.value; });
+    $('mtRecBarrier').addEventListener('input', e => { C.recoveryBarrier = Math.max(0, Math.min(9, Number(e.target.value) || 0)); });
+    $('mtRecStake').addEventListener('input', e => { C.recoveryStake = Number(e.target.value) || 4; renderExecute(); });
 
-    $('mtSide').addEventListener('change', e => {
-      S.side = e.target.value;
-      if (S.view) renderLive(S.view);
-    });
-
-    // Barrier input — typing locks and stops sweep
-    $('mtBarrier').addEventListener('input', e => {
-      const raw = Number(e.target.value);
-      if (!Number.isFinite(raw)) return;
-      const clamped = Math.max(0, Math.min(9, Math.round(raw)));
-      S.barrier = clamped;
-      S.cursorPos = clamped;
-      S.cursorLocked = true;
-      stopSweep();
-      if (S.view) renderLive(S.view);
-    });
-
-    $('mtStake').addEventListener('input', e => {
-      S.stake = Number(e.target.value) || 0;
-      updateStartButton();
-    });
-    $('mtTp').addEventListener('input', e => { S.tp = Number(e.target.value) || 0; });
-    $('mtSl').addEventListener('input', e => { S.sl = Number(e.target.value) || 0; });
-
-    // Ticks presets
-    document.querySelectorAll('#mtTicksGroup button[data-ticks]').forEach(btn => {
+    $('mtTicksGroup').querySelectorAll('button[data-ticks]').forEach(btn => {
       btn.addEventListener('click', () => {
-        S.ticks = Number(btn.dataset.ticks);
-        document.querySelectorAll('#mtTicksGroup button[data-ticks]').forEach(b => {
-          const active = Number(b.dataset.ticks) === S.ticks;
-          b.classList.toggle('btn-primary', active);
-          b.classList.toggle('btn-outline-primary', !active);
+        C.ticks = Number(btn.dataset.ticks);
+        $('mtTicksGroup').querySelectorAll('button').forEach(b => {
+          const on = Number(b.dataset.ticks) === C.ticks;
+          b.classList.toggle('btn-primary', on);
+          b.classList.toggle('btn-outline-primary', !on);
         });
-        const custom = $('mtTicksCustom');
-        if (custom) custom.value = '';
-        updateStartButton();
       });
     });
 
-    // Ticks custom
-    $('mtTicksCustom').addEventListener('input', e => {
-      const v = Number(e.target.value);
-      if (Number.isFinite(v) && v >= 1 && v <= 3600) {
-        S.ticks = Math.round(v);
-        document.querySelectorAll('#mtTicksGroup button[data-ticks]').forEach(b => {
-          b.classList.remove('btn-primary');
-          b.classList.add('btn-outline-primary');
-        });
-        updateStartButton();
-      }
-    });
-
-    // Recovery toggle
-    $('mtRecEnabled').addEventListener('change', e => {
-      S.recoveryEnabled = e.target.checked;
-      $('mtRecFields').style.display = S.recoveryEnabled ? '' : 'none';
-    });
-    $('mtRecThreshold').addEventListener('input', e => {
-      S.recoveryLossesThreshold = Math.max(1, Number(e.target.value) || 2);
-    });
-    $('mtRecSide').addEventListener('change', e => { S.recoverySide = e.target.value; });
-    $('mtRecBarrier').addEventListener('input', e => {
-      const v = Number(e.target.value);
-      if (Number.isFinite(v)) S.recoveryBarrier = Math.max(0, Math.min(9, Math.round(v)));
-    });
-    $('mtRecStake').addEventListener('input', e => { S.recoveryStake = Number(e.target.value) || 0; });
-    $('mtRecTrades').addEventListener('input', e => {
-      S.recoveryTrades = Math.max(1, Number(e.target.value) || 1);
-    });
-
-    // Actions
-    $('mtStartBtn').addEventListener('click', startSession);
-    $('mtSweepBtn').addEventListener('click', () => { startSweep(); });
     $('mtResetBtn').addEventListener('click', () => {
-      stopSweep();
-      S.cursorPos = 0;
-      S.cursorDir = 1;
-      S.cursorLocked = false;
-      renderShell();
+      if (!confirm('Reset session? PnL, losses, and recovery state will clear.')) return;
+      S.trades = []; S.sessionPnl = 0; S.consecutiveLosses = 0;
+      S.recoveryPending = false; S.stopped = false; S.stopReason = null; S.firing = false;
+      renderStatus(); renderExecute(); renderDigits();
+    });
+
+    $('mtAutoBtn').addEventListener('click', toggleAutoMode);
+
+    // Reposition cursor on window resize
+    window.addEventListener('resize', () => {
+      if (S.lastDigit != null) moveCursorTo(S.lastDigit);
     });
   }
 
-  function updateStartButton() {
-    const btn = $('mtStartBtn');
-    if (!btn) return;
-    const ok = isConfigValid();
-    btn.disabled = !ok;
-    if (!ok) {
-      btn.title =
-        (S.side === 'OVER' && S.barrier >= 9) ? 'OVER 9 has no winning digits' :
-        (S.side === 'UNDER' && S.barrier <= 0) ? 'UNDER 0 has no winning digits' :
-        'Check stake / ticks / barrier';
+  // ──────────────────────────────────────────────────────────
+  //  [LIVE-CURSOR] Move cursor to a digit + trail
+  // ──────────────────────────────────────────────────────────
+  function moveCursorTo(digit) {
+    const cursor = $('mtLiveCursor');
+    const digitEl = document.querySelector(`.mt-digit-card[data-digit="${digit}"]`);
+    const trackEl = $('mtCursorTrack');
+    if (!cursor || !digitEl || !trackEl) return;
+
+    const dRect = digitEl.getBoundingClientRect();
+    const tRect = trackEl.getBoundingClientRect();
+    if (dRect.width === 0 || tRect.width === 0) return; // tab hidden
+
+    const center = dRect.left + dRect.width / 2 - tRect.left;
+
+    // Leave a trail dot at the previous position
+    if (S.lastCursorLeft !== null && Math.abs(S.lastCursorLeft - center) > 6) {
+      addTrailDot(S.lastCursorLeft);
+    }
+
+    // Slide cursor
+    cursor.style.opacity = '1';
+    cursor.style.left = `${center}px`;
+    cursor.style.transform = 'translateX(-50%) scale(1.35)';
+    setTimeout(() => {
+      cursor.style.transform = 'translateX(-50%) scale(1)';
+    }, 180);
+
+    // Update the number inside
+    const digitSpan = $('mtLiveCursorDigit');
+    if (digitSpan) digitSpan.textContent = String(digit);
+
+    // Color shift based on digit parity for extra visual sense
+    // even = green, odd = blue-ish (so you see parity movement)
+    if (digit % 2 === 0) {
+      cursor.style.background = '#10b981';
+      cursor.style.boxShadow = '0 0 0 3px #fff, 0 0 14px rgba(16,185,129,0.55)';
     } else {
-      btn.title = '';
+      cursor.style.background = '#3b82f6';
+      cursor.style.boxShadow = '0 0 0 3px #fff, 0 0 14px rgba(59,130,246,0.55)';
     }
+
+    S.lastCursorLeft = center;
   }
 
-  // ────────────────────────────────────────────────────────────
-  //  Render live — histogram + labels
-  // ────────────────────────────────────────────────────────────
-  function renderLive(view) {
-    const barsEl = $('mtDigitBars');
-    const sampleEl = $('mtSampleLabel');
-    const winEl = $('mtWinLabel');
-    const feedEl = $('mtFeedBadge');
-    if (!barsEl || !view) return;
-
-    const freq = Array.isArray(view.digitFreq) ? view.digitFreq : new Array(10).fill(0);
-    const pct = Array.isArray(view.digitFreqPct) ? view.digitFreqPct : new Array(10).fill(0);
-    const total = Number(view.sampleSize) || 0;
-
-    // Sample label
-    if (sampleEl) sampleEl.textContent = total > 0 ? ` (last ${total} ticks)` : '';
-
-    // Feed badge
-    if (feedEl) {
-      const age = Number(view.tickAgeMs);
-      if (!Number.isFinite(age)) {
-        feedEl.className = 'badge bg-secondary';
-        feedEl.textContent = 'feed —';
-      } else if (age < 5_000) {
-        feedEl.className = 'badge bg-success';
-        feedEl.textContent = 'feed live';
-      } else if (age < 15_000) {
-        feedEl.className = 'badge bg-warning text-dark';
-        feedEl.textContent = `feed ${Math.round(age / 1000)}s ago`;
-      } else {
-        feedEl.className = 'badge bg-danger';
-        feedEl.textContent = `feed ${Math.round(age / 1000)}s ago`;
-      }
-    }
-
-    // Win label
-    const winInfo = winPctFromView(view, S.side, S.barrier);
-    if (winEl) {
-      const invalid =
-        (S.side === 'OVER' && S.barrier >= 9) ||
-        (S.side === 'UNDER' && S.barrier <= 0);
-      if (invalid) {
-        winEl.innerHTML = `<span class="text-danger">Impossible (${S.side} ${S.barrier})</span>`;
-      } else {
-        const cls = winInfo.pct >= 50 ? 'text-success' : 'text-muted';
-        winEl.innerHTML =
-          `${S.side} ${S.barrier} → <strong class="${cls}">${winInfo.pct.toFixed(1)}%</strong>` +
-          ` (${winInfo.count}/${winInfo.total})`;
-      }
-    }
-
-    // Histogram
-    const winning = winningDigits(S.side, S.barrier);
-    const maxPct = Math.max(...pct, 1);
-    const isLocked = S.cursorLocked;
-    const cursorPos = isLocked ? S.barrier : S.cursorPos;
-
-    let html = '';
-    for (let d = 0; d < 10; d++) {
-      const count = freq[d] || 0;
-      const p = pct[d] || 0;
-      const isWin = winning.has(d);
-      const isCursor = cursorPos === d;
-      const bg = isWin ? '#00b894' : '#adb5bd';
-      const opacity = isWin ? '1' : '0.55';
-      const border = isLocked
-        ? (isCursor ? '3px solid #0984e3' : '1px solid #dee2e6')
-        : (isCursor ? '3px dashed #e17055' : '1px solid #dee2e6');
-      const heightPct = Math.max(8, (p / maxPct) * 100);
-      const labelBg = isCursor
-        ? (isLocked ? '#0984e3' : '#e17055')
-        : 'transparent';
-      const labelColor = isCursor ? '#fff' : '#212529';
-
-      html += `
-        <div class="mt-digit-col" data-digit="${d}"
-             style="flex:1; display:flex; flex-direction:column; align-items:center;
-                    cursor:pointer; min-width:0;">
-          <div style="font-size:0.68rem; color:#6c757d;">${p.toFixed(1)}%</div>
-          <div style="flex:1; width:100%; display:flex; align-items:flex-end; min-height:60px;">
-            <div style="width:100%; height:${heightPct}%; background:${bg}; opacity:${opacity};
-                        border-radius:3px 3px 0 0; border:${border};
-                        transition:height 0.25s ease, border 0.15s;"></div>
-          </div>
-          <div style="font-weight:700; font-size:0.9rem; padding:4px 0; width:100%;
-                      text-align:center; background:${labelBg}; color:${labelColor};
-                      border-radius:4px; transition:background 0.15s, color 0.15s;">${d}</div>
-          <div style="font-size:0.62rem; color:#adb5bd;">${count}</div>
-        </div>`;
-    }
-    barsEl.innerHTML = html;
-
-    barsEl.querySelectorAll('.mt-digit-col').forEach(el => {
-      el.addEventListener('click', () => {
-        const d = Number(el.dataset.digit);
-        S.barrier = d;
-        S.cursorPos = d;
-        S.cursorLocked = true;
-        stopSweep();
-        const inp = $('mtBarrier');
-        if (inp) inp.value = d;
-        renderLive(S.view);
-        updateStartButton();
-      });
-    });
+  function addTrailDot(leftPx) {
+    const trail = $('mtCursorTrail');
+    if (!trail) return;
+    const dot = document.createElement('div');
+    dot.style.cssText = `
+      position:absolute; top:18px; left:${leftPx}px;
+      width:9px; height:9px; background:#10b981;
+      border-radius:50%; transform:translateX(-50%);
+      opacity:0.65; transition:opacity 1.3s ease-out;
+      pointer-events:none;
+    `;
+    trail.appendChild(dot);
+    // Fade out then remove
+    requestAnimationFrame(() => { dot.style.opacity = '0'; });
+    setTimeout(() => dot.remove(), 1500);
+    while (trail.children.length > TRAIL_MAX) trail.firstChild.remove();
   }
 
-  // ────────────────────────────────────────────────────────────
-  //  Start session
-  // ────────────────────────────────────────────────────────────
-  async function startSession() {
-    if (S.starting) return;
-    if (!isConfigValid()) {
-      window._liveToast?.('Invalid config — check side/barrier/stake/ticks', 'warn');
+  // ──────────────────────────────────────────────────────────
+  //  Flash digit card
+  // ──────────────────────────────────────────────────────────
+  function flashDigit(d) {
+    const card = document.querySelector(`.mt-digit-card[data-digit="${d}"]`);
+    if (!card) return;
+    card.style.transition = 'none';
+    card.style.boxShadow = '0 0 0 4px #10b981, 0 0 18px rgba(16,185,129,0.5)';
+    card.style.transform = 'scale(1.06)';
+    setTimeout(() => {
+      card.style.transition = 'all 0.4s ease';
+      card.style.boxShadow = '';
+      card.style.transform = 'scale(1)';
+    }, 50);
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  Last: badge + tick history
+  // ──────────────────────────────────────────────────────────
+  function renderLastTick() {
+    const el = $('mtLastTickBadge');
+    if (!el) return;
+    if (S.lastDigit === null) { el.innerHTML = 'Last: —'; el.style.background = '#f8f9fa'; return; }
+    const glyph = arrowGlyph(S.lastArrow);
+    const color = arrowColor(S.lastArrow);
+    el.innerHTML = `Last: <strong style="font-size:1.2rem; color:#1a73e8;">${S.lastDigit}</strong>
+                    <span style="color:${color}; font-weight:700; font-size:1.1rem;">${glyph}</span>`;
+    el.style.background = '#d1fae5';
+    el.style.borderColor = '#10b981';
+    setTimeout(() => { el.style.background = '#f8f9fa'; el.style.borderColor = '#dee2e6'; }, 350);
+  }
+
+  function renderTickHistory() {
+    const el = $('mtTickHistory');
+    if (!el) return;
+    if (S.tickHistory.length === 0) {
+      el.innerHTML = '<span class="text-muted small">Waiting for ticks…</span>';
       return;
     }
+    let html = '';
+    for (let i = 0; i < S.tickHistory.length; i++) {
+      const t = S.tickHistory[i];
+      const isNewest = i === 0;
+      const bg = isNewest ? '#10b981' : '#fff';
+      const fg = isNewest ? '#fff' : '#212529';
+      const border = isNewest ? '2px solid #059669' : '1px solid #cbd5e1';
+      const size = isNewest ? '1.5rem' : '1.15rem';
+      const pad = isNewest ? '4px 10px' : '2px 8px';
+      html += `
+        <div style="display:inline-flex; align-items:center; gap:3px;
+                    background:${bg}; color:${fg}; border:${border};
+                    border-radius:6px; padding:${pad}; font-weight:700;
+                    font-size:${size}; line-height:1;
+                    box-shadow:${isNewest ? '0 0 8px rgba(16,185,129,0.5)' : 'none'};
+                    transition:all 0.2s;">
+          ${t.digit}
+          <span style="font-size:0.7em; color:${isNewest ? '#fff' : arrowColor(t.arrow)};">${arrowGlyph(t.arrow)}</span>
+        </div>`;
+    }
+    el.innerHTML = html;
+  }
 
-    const body = {
-      // base trade
-      symbol: S.symbol,
-      side: S.side,
-      barrier: S.barrier,
-      stake: S.stake,
-      durationTicks: S.ticks,
+  // ──────────────────────────────────────────────────────────
+  //  Digit cards (STEP 1)
+  // ──────────────────────────────────────────────────────────
+  function renderDigitsPlaceholder() {
+    const el = $('mtDigitStrip');
+    if (!el) return;
+    el.innerHTML = '<div class="text-muted small p-3 w-100 text-center">Waiting for digit data…</div>';
+  }
 
-      // recovery
-      recoveryEnabled: !!S.recoveryEnabled,
-      recoveryLossesThreshold: S.recoveryLossesThreshold,
-      recoveryStake: S.recoveryStake,
-      recoveryBarrier: S.recoveryBarrier,
-      recoverySide: S.recoverySide,
-      recoveryTrades: S.recoveryTrades,
+  function renderDigits() {
+    const el = $('mtDigitStrip');
+    if (!el) return;
+    if (!S.view) { renderDigitsPlaceholder(); return; }
 
-      // risk
-      botTakeProfit: S.tp,
-      botStopLoss: S.sl,
-      maxStake: S.maxStake,
+    let html = '';
+    for (let d = 0; d <= 9; d++) {
+      const dp = digitPct(S.view, d);
+      const op = pctOver(S.view, d);
+      const up = pctUnder(S.view, d);
+      const overValid = d < 9;
+      const underValid = d > 0;
 
-      // explicitly disable other subsystems
-      flipEnabled: false,
-      shadowWinsRequired: 0,
-      shadowObservational: false,
-      compoundEnabled: false,
-    };
+      const isSelected = d === S.selectedBarrier;
+      const isCursor = S.autoMode && S.cursorPos === d;
+      const isCursorTarget = isCursor && d === S.selectedBarrier;
 
-    const btn = $('mtStartBtn');
-    S.starting = true;
-    if (btn) {
-      btn.disabled = true;
-      btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Starting…';
+      const border = isCursorTarget
+        ? '3px solid #e17055'
+        : isCursor
+          ? '3px dashed #e17055'
+          : isSelected
+            ? '3px solid #1a73e8'
+            : '1px solid #dee2e6';
+      const bg = isSelected ? '#e0f2fe' : (isCursor ? '#fff7ed' : '#fff');
+
+      html += `
+        <div class="mt-digit-card" data-digit="${d}"
+             style="flex:1; min-width:0; border:${border}; background:${bg};
+                    border-radius:8px; padding:8px 4px; cursor:pointer;
+                    text-align:center; transition:all 0.15s;">
+          <div style="font-size:1.5rem; font-weight:800; line-height:1; color:${isSelected ? '#1a73e8' : '#212529'};">${d}</div>
+          <div style="font-size:0.62rem; color:#6c757d; margin-top:2px;">${dp.toFixed(1)}%</div>
+          <div style="display:flex; justify-content:space-between; font-size:0.58rem; margin-top:4px; padding:0 2px; gap:2px;">
+            <span style="color:${overValid ? colorPct(op) : '#adb5bd'};"
+                  title="OVER ${d}: ${overValid ? op.toFixed(1) + '%' : 'impossible'}">
+              ${overValid ? 'O ' + op.toFixed(0) + '%' : 'O —'}
+            </span>
+            <span style="color:${underValid ? colorPct(up) : '#adb5bd'};"
+                  title="UNDER ${d}: ${underValid ? up.toFixed(1) + '%' : 'impossible'}">
+              ${underValid ? 'U ' + up.toFixed(0) + '%' : 'U —'}
+            </span>
+          </div>
+        </div>`;
+    }
+    el.innerHTML = html;
+
+    el.querySelectorAll('.mt-digit-card').forEach(card => {
+      card.addEventListener('click', () => {
+        S.selectedBarrier = Number(card.dataset.digit);
+        renderDigits(); renderSide(); renderExecute();
+      });
+    });
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  Side selector
+  // ──────────────────────────────────────────────────────────
+  function renderSide() {
+    const el = $('mtSideRow');
+    if (!el) return;
+    const b = S.selectedBarrier;
+    const overValid = b < 9;
+    const underValid = b > 0;
+    const overCls = S.selectedSide === 'OVER' ? 'btn-success' : 'btn-outline-success';
+    const underCls = S.selectedSide === 'UNDER' ? 'btn-danger' : 'btn-outline-danger';
+
+    el.innerHTML = `
+      <button class="btn ${overCls} flex-fill" data-side="OVER" ${overValid ? '' : 'disabled'}
+              title="${overValid ? '' : 'OVER 9 impossible'}">
+        <i class="fas fa-arrow-up me-1"></i>OVER ${b}
+        ${overValid && S.view ? `<span class="ms-2 small">(${pctOver(S.view, b).toFixed(1)}%)</span>` : ''}
+      </button>
+      <button class="btn ${underCls} flex-fill" data-side="UNDER" ${underValid ? '' : 'disabled'}
+              title="${underValid ? '' : 'UNDER 0 impossible'}">
+        <i class="fas fa-arrow-down me-1"></i>UNDER ${b}
+        ${underValid && S.view ? `<span class="ms-2 small">(${pctUnder(S.view, b).toFixed(1)}%)</span>` : ''}
+      </button>`;
+
+    el.querySelectorAll('button[data-side]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        S.selectedSide = btn.dataset.side;
+        renderSide(); renderExecute();
+      });
+    });
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  Execute (STEP 3)
+  // ──────────────────────────────────────────────────────────
+  function renderExecute() {
+    const el = $('mtExecuteRow');
+    if (!el) return;
+    const eff = effectiveConfig();
+    const busy = S.firing || hasOpenTrade();
+    const stopped = S.stopped;
+    const invalid =
+      (eff.side === 'OVER' && eff.barrier >= 9) ||
+      (eff.side === 'UNDER' && eff.barrier <= 0);
+    const disabled = busy || stopped || invalid;
+
+    const winPct = eff.side === 'OVER'
+      ? (S.view ? pctOver(S.view, eff.barrier) : 0)
+      : (S.view ? pctUnder(S.view, eff.barrier) : 0);
+
+    const btnCls = eff.isRecovery ? 'btn-warning' : (eff.side === 'OVER' ? 'btn-success' : 'btn-danger');
+
+    const label = eff.isRecovery
+      ? `🔄 EXECUTE RECOVERY · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)}`
+      : `▶ EXECUTE · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)} · ${C.ticks}t`;
+
+    const winInfo = invalid
+      ? '<span class="text-danger fw-bold">⚠ Impossible config</span>'
+      : (S.view
+          ? `<span style="color:${colorPct(winPct)}; font-weight:700;">${winPct.toFixed(1)}%</span> win chance (historical)`
+          : '<span class="text-muted">waiting for digit data…</span>');
+
+    const reason = stopped
+      ? `<span class="text-danger fw-bold">⛔ ${S.stopReason}</span>`
+      : busy
+        ? '<span class="text-warning">⏳ trade pending…</span>'
+        : '';
+
+    el.innerHTML = `
+      <div class="d-flex flex-wrap gap-2 align-items-center">
+        <button class="btn ${btnCls} btn-lg px-4" id="mtExecuteBtn" ${disabled ? 'disabled' : ''}>${label}</button>
+        <div class="small">${winInfo} ${reason}</div>
+      </div>`;
+
+    const btn = $('mtExecuteBtn');
+    if (btn) btn.addEventListener('click', executeClick);
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  Status
+  // ──────────────────────────────────────────────────────────
+  function renderStatus() {
+    const pnlEl = $('mtStatusPnl');
+    const tradesEl = $('mtStatusTrades');
+    const lossesEl = $('mtStatusLosses');
+    const recEl = $('mtStatusRecovery');
+    const pendingEl = $('mtStatusPending');
+    const stopEl = $('mtStopReason');
+
+    if (pnlEl) {
+      const cls = S.sessionPnl >= 0 ? 'text-success' : 'text-danger';
+      pnlEl.innerHTML = `<strong>PnL:</strong> <span class="${cls}">${S.sessionPnl >= 0 ? '+' : ''}$${S.sessionPnl.toFixed(2)}</span>`;
+    }
+    if (tradesEl) tradesEl.innerHTML = `<strong>Trades:</strong> ${S.trades.length}`;
+    if (lossesEl) lossesEl.innerHTML = `<strong>Losses:</strong> ${S.consecutiveLosses}`;
+
+    if (recEl) {
+      if (!C.recoveryEnabled) {
+        recEl.innerHTML = '<strong>Recovery:</strong> <span class="text-muted">off</span>';
+      } else if (S.recoveryPending) {
+        recEl.innerHTML = `<strong>Recovery:</strong> <span class="text-warning fw-bold">PENDING → next Execute fires ${C.recoverySide} ${C.recoveryBarrier} @ $${C.recoveryStake}</span>`;
+      } else {
+        const rem = Math.max(0, C.recoveryThreshold - S.consecutiveLosses);
+        recEl.innerHTML = `<strong>Recovery:</strong> armed · ${S.consecutiveLosses}/${C.recoveryThreshold} to switch`;
+      }
     }
 
+    const pendingCount = S.trades.filter(t => !t.resolved).length;
+    if (pendingEl) pendingEl.innerHTML = pendingCount > 0 ? `<i class="fas fa-spinner fa-spin me-1"></i>${pendingCount} pending…` : '';
+    if (stopEl) stopEl.innerHTML = S.stopped ? `⛔ ${S.stopReason} — Reset to trade again` : '';
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  Fire
+  // ──────────────────────────────────────────────────────────
+  async function executeClick() {
+    if (S.firing) return;
+    if (hasOpenTrade()) { window._liveToast?.('Wait for current trade to close', 'warn'); return; }
+    if (S.stopped) { window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn'); return; }
+
+    const eff = effectiveConfig();
+    if (eff.side === 'OVER' && eff.barrier >= 9) { window._liveToast?.('OVER 9 impossible', 'warn'); return; }
+    if (eff.side === 'UNDER' && eff.barrier <= 0) { window._liveToast?.('UNDER 0 impossible', 'warn'); return; }
+    if (!Number.isFinite(eff.stake) || eff.stake < 0.35) { window._liveToast?.('Stake must be >= $0.35', 'warn'); return; }
+
+    S.firing = true;
+    renderExecute();
+
     try {
-      const res = await fetch('/api/bots/threshold_switch_recovery/start', {
+      const res = await fetch('/api/bots/manual/trade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          symbol: C.symbol, side: eff.side, barrier: eff.barrier,
+          stake: eff.stake, ticks: C.ticks,
+        }),
       });
       const data = await res.json().catch(() => ({}));
-      if (data.success) {
-        window._liveToast?.(
-          `Session started · ${S.side} ${S.barrier} @ $${S.stake.toFixed(2)} (${S.ticks}t)` +
-          (S.recoveryEnabled ? ` · recovery ${S.recoverySide} ${S.recoveryBarrier} @ $${S.recoveryStake}` : ''),
-          'success'
-        );
-        if (typeof window.onBotEvent === 'function') window.onBotEvent();
-      } else {
-        window._liveToast?.('Start failed: ' + (data.error || 'unknown'), 'error');
-      }
+      if (!data.success) { window._liveToast?.(`Fire failed: ${data.error || 'unknown'}`, 'error'); return; }
+
+      S.trades.push({
+        contractId: String(data.contractId),
+        side: eff.side, barrier: eff.barrier, stake: eff.stake,
+        isRecovery: eff.isRecovery,
+        firedAt: Date.now(), seenOpenAt: null, resolved: false, pnl: null, result: null,
+      });
+
+      window._liveToast?.(
+        `${eff.isRecovery ? '🔄 RECOVERY · ' : ''}${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)}`,
+        eff.isRecovery ? 'warning' : 'success'
+      );
     } catch (err) {
-      window._liveToast?.('Start failed: ' + err.message, 'error');
+      window._liveToast?.('Fire failed: ' + err.message, 'error');
     } finally {
-      S.starting = false;
-      if (btn) {
-        btn.disabled = !isConfigValid();
-        btn.innerHTML = '<i class="fas fa-play"></i> Start Session';
-      }
+      S.firing = false;
+      renderExecute(); renderStatus();
     }
   }
 
-  // ────────────────────────────────────────────────────────────
-  //  Mount — inject #mtRoot into #manualTradeContainer
-  // ────────────────────────────────────────────────────────────
+  function hasOpenTrade() {
+    return S.trades.some(t => !t.resolved && t.seenOpenAt);
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  Polling — resolve trades
+  // ──────────────────────────────────────────────────────────
+  function startPolling() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(checkPending, POLL_MS);
+  }
+
+  function checkPending() {
+    const positions = (window.dashboardState && window.dashboardState.positions) || [];
+    const states = (window.dashboardState && window.dashboardState.contractStates) || {};
+    const now = Date.now();
+    let changed = false;
+
+    for (const t of S.trades) {
+      if (t.resolved) continue;
+      const pos = positions.find(p => String(p.id ?? p.contractId) === t.contractId);
+      if (pos) {
+        if (!t.seenOpenAt) { t.seenOpenAt = now; changed = true; }
+        t.lastPnl = Number(pos.unrealizedPL) || 0;
+        continue;
+      }
+      if (!t.seenOpenAt) {
+        if (now - t.firedAt > 6000) { resolveTrade(t, states[t.contractId]?.currentProfit ?? 0); changed = true; }
+        continue;
+      }
+      const finalPnl = states[t.contractId]?.currentProfit ?? t.lastPnl ?? 0;
+      resolveTrade(t, Number(finalPnl) || 0);
+      changed = true;
+    }
+
+    if (changed) { renderExecute(); renderStatus(); renderDigits(); }
+  }
+
+  function resolveTrade(t, pnl) {
+    t.resolved = true;
+    t.pnl = pnl;
+    t.result = pnl > 0 ? 'WIN' : pnl < 0 ? 'LOSS' : 'BREAKEVEN';
+    t.closedAt = Date.now();
+    S.sessionPnl += pnl;
+
+    if (t.isRecovery) {
+      S.recoveryPending = false;
+      S.consecutiveLosses = 0;
+    } else if (t.result === 'WIN') {
+      S.consecutiveLosses = 0;
+    } else if (t.result === 'LOSS') {
+      S.consecutiveLosses++;
+      if (C.recoveryEnabled && S.consecutiveLosses >= C.recoveryThreshold) {
+        S.recoveryPending = true;
+        S.consecutiveLosses = 0;
+      }
+    }
+
+    if (C.tp > 0 && S.sessionPnl >= C.tp) {
+      S.stopped = true; S.stopReason = `TP hit +$${S.sessionPnl.toFixed(2)}`; stopAutoMode();
+    } else if (C.sl > 0 && S.sessionPnl <= -C.sl) {
+      S.stopped = true; S.stopReason = `SL hit $${S.sessionPnl.toFixed(2)}`; stopAutoMode();
+    }
+
+    window._liveToast?.(
+      `${t.result} ${t.side} ${t.barrier} · ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`,
+      t.result === 'WIN' ? 'success' : 'error'
+    );
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  Auto mode
+  // ──────────────────────────────────────────────────────────
+  function toggleAutoMode() {
+    const btn = $('mtAutoBtn');
+    if (!btn) return;
+    if (S.autoMode) { stopAutoMode(); return; }
+    if (hasOpenTrade()) { window._liveToast?.('Wait for current trade to close', 'warn'); return; }
+    if (S.stopped) { window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn'); return; }
+
+    S.autoMode = true;
+    S.cursorPos = 0;
+    btn.classList.remove('btn-outline-primary');
+    btn.classList.add('btn-primary');
+    btn.innerHTML = '<i class="fas fa-stop"></i> Auto: ON';
+    renderDigits();
+    startAutoSweep();
+  }
+
+  function startAutoSweep() {
+    stopAutoSweepTimers();
+    S.autoTimer = setInterval(() => {
+      if (!S.autoMode) return;
+      if (hasOpenTrade()) return;
+      if (S.stopped) { stopAutoMode(); return; }
+      S.cursorPos = (S.cursorPos + 1) % 10;
+      renderDigits();
+      if (S.cursorPos === S.selectedBarrier) {
+        if (S.autoDwellTimer) clearTimeout(S.autoDwellTimer);
+        S.autoDwellTimer = setTimeout(() => {
+          if (!S.autoMode) return;
+          if (hasOpenTrade()) return;
+          if (S.stopped) { stopAutoMode(); return; }
+          executeClick();
+        }, AUTO_DWELL_MS);
+      }
+    }, AUTO_STEP_MS);
+  }
+
+  function stopAutoSweepTimers() {
+    if (S.autoTimer) { clearInterval(S.autoTimer); S.autoTimer = null; }
+    if (S.autoDwellTimer) { clearTimeout(S.autoDwellTimer); S.autoDwellTimer = null; }
+  }
+
+  function stopAutoMode() {
+    S.autoMode = false;
+    S.cursorPos = -1;
+    stopAutoSweepTimers();
+    const btn = $('mtAutoBtn');
+    if (btn) {
+      btn.classList.remove('btn-primary');
+      btn.classList.add('btn-outline-primary');
+      btn.innerHTML = '<i class="fas fa-magic"></i> Auto: OFF';
+    }
+    renderDigits();
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  Mount
+  // ──────────────────────────────────────────────────────────
   function mount() {
-    const target = document.getElementById('manualTradeContainer');
+    const target = $('manualTradeContainer');
     if (!target) return;
-    let root = document.getElementById('mtRoot');
+    let root = $('mtRoot');
     if (!root) {
       root = document.createElement('div');
       root.id = 'mtRoot';
+      target.innerHTML = '';
       target.appendChild(root);
     }
     renderShell();
   }
 
   document.addEventListener('DOMContentLoaded', () => {
-    // Try mount immediately (in case the container already exists)
-    setTimeout(mount, 250);
-
-    // Re-mount when section-bots becomes visible
+    setTimeout(mount, 200);
     const section = document.getElementById('section-bots');
     if (section && typeof MutationObserver !== 'undefined') {
-      const obs = new MutationObserver(() => {
-        if (!document.getElementById('mtRoot')) mount();
-      });
+      const obs = new MutationObserver(() => { if (!$('mtRoot')) mount(); });
       obs.observe(section, { attributes: true, attributeFilter: ['style', 'class'] });
     }
   });
 
-  // Expose for debugging
-  window.manualTrade = { mount, state: S };
+  window.manualTrade = { mount, state: S, config: C };
 })();
