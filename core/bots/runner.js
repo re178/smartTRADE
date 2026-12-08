@@ -118,6 +118,8 @@ class BotRunner extends EventEmitter {
       openPositionRejections: 0,
       compoundGrowths: 0,
       compoundResets: 0,
+      recoveryTriggers: 0,
+      recoveryCompletions: 0,
       watchdogResets: 0,
       autoStops: 0,
       pendingPrunedTimeouts: 0,
@@ -131,6 +133,15 @@ class BotRunner extends EventEmitter {
     const instanceId = `bot-${this._nextInstanceId++}-${Date.now()}`;
     const finalConfig = Object.assign({}, bot.defaultConfig, config || {});
     const symbol = normalizeSymbol(finalConfig.symbol);
+
+    // [FEATURE-RECOVERY] Mutual exclusion: recovery and compound both
+    // override stake on win/loss. Running them together produces chaotic
+    // behaviour — refuse to start.
+    if (finalConfig.recoveryEnabled && finalConfig.compoundEnabled) {
+      throw new Error(
+        'Cannot enable recovery and compound stake simultaneously — both override stake on win/loss. Pick one.'
+      );
+    }
 
     const mode = this._shadowModeForConfig(finalConfig, bot);
     const shadow = mode !== 'off' ? {
@@ -147,6 +158,7 @@ class BotRunner extends EventEmitter {
     } : null;
 
     const compound = this._buildCompoundState(finalConfig, bot);
+    const recovery = this._buildRecoveryState(finalConfig, bot);
 
     const instance = {
       instanceId, botId, name: bot.name, assetClass: bot.assetClass, contractClass: bot.contractClass,
@@ -164,6 +176,7 @@ class BotRunner extends EventEmitter {
       _pendingContracts: new Map(),
       shadow,
       compound,
+      recovery,
       _trailingPeaks: new Map(),
       stats: {
         runs: 0, cycles: 0, entries: 0, wins: 0, losses: 0, pnl: 0, peakPnl: 0, consecutiveLosses: 0,
@@ -222,7 +235,8 @@ class BotRunner extends EventEmitter {
       (finalConfig._edgeTest ? ' [EDGE TEST]' : '') +
       (mode !== 'off' ? ` [SHADOW ${mode.toUpperCase()}${mode === 'gated' ? ` gate=${shadow.currentGate} stake=$${finalConfig.shadowStake}` : ''}]` : '') +
       (TRAIL_ELIGIBLE_CLASSES.has(bot.contractClass) && finalConfig.trailingEnabled ? ' [TRAILING]' : '') +
-      (compound ? ` [COMPOUND base=$${compound.baseStake} max=$${compound.maxStake} rate=${compound.growthRatePct}%]` : '')
+      (compound ? ` [COMPOUND base=$${compound.baseStake} max=$${compound.maxStake} rate=${compound.growthRatePct}%]` : '') +
+      (recovery ? ` [RECOVERY threshold=${recovery.threshold}L alt=${recovery.alt.side}${recovery.alt.barrier}@$${recovery.alt.stake}×${recovery.maxTrades}]` : '')
     );
     const summary = this._summarize(instance);
     this.emit('botStarted', summary);
@@ -253,6 +267,136 @@ class BotRunner extends EventEmitter {
       lastGrowthAt: null,
       lastResetAt: null,
     };
+  }
+
+  // [FEATURE-RECOVERY] Threshold-switch state machine.
+  //
+  // Reads config once at start; keeps a snapshot of base and alt parameters.
+  // The live `currentStake / currentBarrier / currentSide` are what
+  // evaluate() will read on the next cycle via ctx.recovery.
+  //
+  // For bots that only read `stake` (i.e. all existing synthetic bots),
+  // recovery still works as a stake escalator because _getEffectiveStake()
+  // prefers recovery.currentStake while inRecovery === true.
+  //
+  // Only threshold_switch_recovery's evaluate() actually changes barrier/side.
+  _buildRecoveryState(config, bot) {
+    if (!config.recoveryEnabled) return null;
+    if ((config.recoveryMode || 'threshold_switch') !== 'threshold_switch') return null;
+
+    const baseStake = Math.max(0.01, round2(Number(config.stake) || 1));
+    const baseBarrier = Number(config.barrier);
+    const baseSide = String(config.side || 'OVER').toUpperCase();
+    const altStake = Math.max(0.01, round2(Number(config.recoveryStake) || baseStake * 4));
+    const altBarrier = Number(config.recoveryBarrier);
+    const altSide = String(config.recoverySide || 'UNDER').toUpperCase();
+    const threshold = Math.max(1, Number(config.recoveryLossesThreshold) || 2);
+    const maxTrades = Math.max(1, Number(config.recoveryTrades) || 1);
+
+    return {
+      enabled: true,
+      mode: 'threshold_switch',
+      threshold,
+      maxTrades,
+      lossCount: 0,
+      inRecovery: false,
+      tradesInRecovery: 0,
+      triggerCount: 0,
+      lossCountBefore: 0,
+      lastTriggerAt: null,
+      lastCompletionAt: null,
+      base: { stake: baseStake, barrier: baseBarrier, side: baseSide },
+      alt: { stake: altStake, barrier: altBarrier, side: altSide },
+      currentStake: baseStake,
+      currentBarrier: baseBarrier,
+      currentSide: baseSide,
+    };
+  }
+
+  // [FEATURE-RECOVERY] Advances the state machine on trade close.
+  // Called from _onTradeClosed for non-shadow-phase trades only.
+  //
+  // Behaviour:
+  //   • in recovery + trade closes  → tradesInRecovery++, reset to base if >= maxTrades
+  //   • NOT in recovery + LOSS      → lossCount++, trigger recovery if >= threshold
+  //   • NOT in recovery + WIN       → lossCount = 0
+  //
+  // Recovery trade's own win/loss is IGNORED for trigger counting — after
+  // the recovery sequence completes, lossCount resets to 0 regardless of
+  // outcome. This matches the RTS DBot exactly.
+  _applyThresholdSwitchAfterTrade(instance, run) {
+    const r = instance.recovery;
+    if (!r || !r.enabled) return;
+    if (!run) return;
+    if (run.shadowPhase) return;
+
+    // ── In recovery: count the recovery trade ──
+    if (r.inRecovery) {
+      r.tradesInRecovery++;
+      if (r.tradesInRecovery >= r.maxTrades) {
+        const wasWin = run.result === 'WIN';
+        r.inRecovery = false;
+        r.tradesInRecovery = 0;
+        r.lossCount = 0;
+        r.currentStake = r.base.stake;
+        r.currentBarrier = r.base.barrier;
+        r.currentSide = r.base.side;
+        r.lastCompletionAt = new Date().toISOString();
+        this._metrics.recoveryCompletions++;
+        logger.info(
+          `[BotRunner] ${instance.instanceId}: RECOVERY COMPLETE (${wasWin ? 'WIN' : 'LOSS'}) — ` +
+          `back to BASE ${r.base.side} ${r.base.barrier} @ $${r.base.stake.toFixed(2)} · ` +
+          `total triggers=${r.triggerCount}`
+        );
+        try {
+          this.emit('botRecoveryComplete', {
+            instanceId: instance.instanceId,
+            botId: instance.botId,
+            recoveryOutcome: run.result,
+            triggerCount: r.triggerCount,
+            timestamp: new Date().toISOString(),
+          });
+        } catch (_) {}
+      }
+      return;
+    }
+
+    // ── Normal phase: track losses / reset on win ──
+    if (run.result === 'LOSS') {
+      r.lossCount++;
+      if (r.lossCount >= r.threshold) {
+        r.lossCountBefore = r.lossCount;
+        r.inRecovery = true;
+        r.tradesInRecovery = 0;
+        r.lossCount = 0;
+        r.triggerCount++;
+        r.lastTriggerAt = new Date().toISOString();
+        r.currentStake = r.alt.stake;
+        r.currentBarrier = r.alt.barrier;
+        r.currentSide = r.alt.side;
+        this._metrics.recoveryTriggers++;
+        logger.warn(
+          `[BotRunner] ${instance.instanceId}: RECOVERY TRIGGERED after ${r.lossCountBefore}L — ` +
+          `${r.alt.side} ${r.alt.barrier} @ $${r.alt.stake.toFixed(2)} for ${r.maxTrades} trade(s) · ` +
+          `trigger #${r.triggerCount}`
+        );
+        try {
+          this.emit('botRecoveryTrigger', {
+            instanceId: instance.instanceId,
+            botId: instance.botId,
+            lossesBefore: r.lossCountBefore,
+            altStake: r.alt.stake,
+            altBarrier: r.alt.barrier,
+            altSide: r.alt.side,
+            maxTrades: r.maxTrades,
+            triggerCount: r.triggerCount,
+            timestamp: new Date().toISOString(),
+          });
+        } catch (_) {}
+      }
+    } else if (run.result === 'WIN') {
+      r.lossCount = 0;
+    }
   }
 
   // User config is authoritative:
@@ -369,6 +513,16 @@ class BotRunner extends EventEmitter {
           .filter(i => i.compound && i.compound.enabled)
           .length,
       },
+      recovery: {
+        triggers: this._metrics.recoveryTriggers,
+        completions: this._metrics.recoveryCompletions,
+        instancesWithRecovery: Array.from(this._instances.values())
+          .filter(i => i.recovery && i.recovery.enabled)
+          .length,
+        instancesInRecovery: Array.from(this._instances.values())
+          .filter(i => i.recovery && i.recovery.enabled && i.recovery.inRecovery)
+          .length,
+      },
       health: {
         watchdogResets: this._metrics.watchdogResets,
         autoStops: this._metrics.autoStops,
@@ -452,6 +606,11 @@ class BotRunner extends EventEmitter {
   }
 
   _getEffectiveStake(instance, tradeParams) {
+    // [FEATURE-RECOVERY] Recovery overrides everything while active —
+    // it's a deliberate, temporary stake escalation on the alt parameters.
+    if (instance.recovery && instance.recovery.enabled && instance.recovery.inRecovery) {
+      return round2(instance.recovery.currentStake);
+    }
     if (instance.compound && instance.compound.enabled) {
       return round2(instance.compound.currentStake);
     }
@@ -955,6 +1114,15 @@ class BotRunner extends EventEmitter {
       const timeframe = instance.config.timeframe || 'M5';
       const ctx = { config: instance.config, stats: instance.stats };
 
+      // [FEATURE-RECOVERY] Expose the recovery state machine to evaluate().
+      // Bots that don't read it simply ignore the field. Bots that do
+      // (threshold_switch_recovery) use it to pick barrier/side/stake.
+      if (instance.recovery && instance.recovery.enabled) {
+        ctx.recovery = instance.recovery;
+      } else {
+        ctx.recovery = null;
+      }
+
       if (bot.assetClass === 'fx') {
         const state = await deepMarketState.compute(instance.symbol, timeframe, 200).catch(() => null);
         if (!state) { instance.lastReason = 'no deep state'; return; }
@@ -1279,6 +1447,20 @@ class BotRunner extends EventEmitter {
       gateAtEntry: null, originalGate: null, gateTightenCount: 0,
     };
 
+    // [FEATURE-RECOVERY] Capture recovery phase at the moment of entry.
+    // We snapshot BEFORE the trade closes so the run receipt records
+    // "was this trade part of a recovery sequence?" correctly.
+    const recoverySnapshot = {
+      recoveryEnabled: !!(instance.recovery && instance.recovery.enabled),
+      recoveryPhase: !!(instance.recovery && instance.recovery.enabled && instance.recovery.inRecovery),
+      recoveryStep: (instance.recovery && instance.recovery.enabled && instance.recovery.inRecovery)
+        ? (instance.recovery.tradesInRecovery + 1)
+        : null,
+      recoveryTriggerCount: (instance.recovery && instance.recovery.enabled)
+        ? instance.recovery.triggerCount
+        : null,
+    };
+
     const md = (result && result.metadata) || {};
 
     try {
@@ -1294,6 +1476,7 @@ class BotRunner extends EventEmitter {
         isEdgeTest: !!instance.config._edgeTest,
         regimeCode: currentRegime, session: currentSession, entryThesis,
         ...shadowSnapshot,
+        ...recoverySnapshot,
         shadowPhase: !!shadowPhase,
         payoutPerPoint: md.payoutPerPoint != null ? Number(md.payoutPerPoint) : null,
         growthRate: md.growthRate != null ? Number(md.growthRate) : null,
@@ -1414,6 +1597,7 @@ class BotRunner extends EventEmitter {
         side: tradeParams.contractType || direction, entryPrice: result.entryPrice,
         stake: stakeCheck.stake, reasons, flipped: instance.stats.flipped,
         shadowPhase: isShadowPhase,
+        recoveryPhase: !!(instance.recovery && instance.recovery.enabled && instance.recovery.inRecovery),
         timestamp: new Date().toISOString(),
       });
 
@@ -1605,6 +1789,8 @@ class BotRunner extends EventEmitter {
           this._applyCompoundAfterWin(instance, run);
           this._adaptGateAfterReal(instance, run.result);
           this._applyObservationalShadow(instance, run);
+          // [FEATURE-RECOVERY] Advance the threshold-switch state machine.
+          this._applyThresholdSwitchAfterTrade(instance, run);
         }
 
         this.emit('botResult', {
@@ -1619,6 +1805,14 @@ class BotRunner extends EventEmitter {
             winsSinceReset: instance.compound.winsSinceReset,
             growthCount: instance.compound.growthCount,
             resetCount: instance.compound.resetCount,
+          } : null,
+          recovery: instance.recovery && instance.recovery.enabled ? {
+            inRecovery: instance.recovery.inRecovery,
+            tradesInRecovery: instance.recovery.tradesInRecovery,
+            triggerCount: instance.recovery.triggerCount,
+            currentStake: Number(instance.recovery.currentStake.toFixed(2)),
+            currentBarrier: instance.recovery.currentBarrier,
+            currentSide: instance.recovery.currentSide,
           } : null,
           timestamp: new Date().toISOString(),
         });
@@ -1680,6 +1874,25 @@ class BotRunner extends EventEmitter {
       lastResetAt: instance.compound.lastResetAt,
     } : null;
 
+    const recoveryForSummary = instance.recovery && instance.recovery.enabled ? {
+      enabled: true,
+      mode: instance.recovery.mode,
+      threshold: instance.recovery.threshold,
+      maxTrades: instance.recovery.maxTrades,
+      lossCount: instance.recovery.lossCount,
+      inRecovery: instance.recovery.inRecovery,
+      tradesInRecovery: instance.recovery.tradesInRecovery,
+      triggerCount: instance.recovery.triggerCount,
+      lossCountBefore: instance.recovery.lossCountBefore,
+      lastTriggerAt: instance.recovery.lastTriggerAt,
+      lastCompletionAt: instance.recovery.lastCompletionAt,
+      base: { ...instance.recovery.base },
+      alt: { ...instance.recovery.alt },
+      currentStake: Number(instance.recovery.currentStake.toFixed(2)),
+      currentBarrier: instance.recovery.currentBarrier,
+      currentSide: instance.recovery.currentSide,
+    } : null;
+
     const pendingIds = instance._pendingContracts ? Array.from(instance._pendingContracts.keys()) : [];
 
     return {
@@ -1695,6 +1908,7 @@ class BotRunner extends EventEmitter {
       shadow: shadowForSummary,
       trailing: trailingForSummary,
       compound: compoundForSummary,
+      recovery: recoveryForSummary,
     };
   }
 }
