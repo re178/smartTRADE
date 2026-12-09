@@ -4,17 +4,15 @@
 // [FEATURE-MANUAL-TRADE] POST /bots/manual/trade — single-shot manual
 //   over/under fire. Stateless from the server's perspective.
 //
-// [FAST-PATH] Proposal pre-warming:
-//   POST /bots/manual/prewarm   — start background proposal subscription
-//   POST /bots/manual/unprewarm — cancel it
-//   The trade endpoint uses a fresh (<500ms) pre-warmed proposal when
-//   available, skipping the proposal round-trip to Deriv (~200–300ms
-//   saved per trade). If the broker does not support pre-warming (the
-//   broker file hasn't been upgraded yet), everything still works via
-//   the original cold path.
-//
-//   Pre-warming is transparent to the frontend — the trade endpoint
-//   still accepts the same body and returns the same response shape.
+// [FAST-PATH-PREWARM] Proposal pre-warming:
+//   POST /bots/manual/prewarm   — cache a ready-to-buy proposal via broker
+//   POST /bots/manual/unprewarm — clear the cache
+//   Trade endpoint uses broker.buyPrewarmedProposal() when the cache is
+//   warm → saves ~150–300ms per trade (skips the proposal round-trip).
+//   Falls back cleanly to the cold path (contractService.placeContract)
+//   when prewarm is missing, stale, params-don't-match, or broker.js
+//   hasn't been upgraded yet. Zero regression — the trade endpoint works
+//   the same with or without prewarm.
 
 'use strict';
 
@@ -29,95 +27,26 @@ const contractService = require('../core/execution/contractService');
 const logger = require('../infrastructure/logger') || console;
 
 // ─────────────────────────────────────────────────────────────
-// [FAST-PATH] Pre-warm cache — one entry per server
-//   { key, proposalId, askPrice, spot, at }
-// key = `${symbol}|${side}|${barrier}|${stake}|${ticks}`
-// Populated by /bots/manual/prewarm + broker's background subscription.
-// Consumed once by /bots/manual/trade; invalidated after use.
+// [FAST-PATH-PREWARM] Helpers
 // ─────────────────────────────────────────────────────────────
-const PREWARM_TTL_MS = 500;
-let _prewarm = null;
-let _prewarmTimer = null;
-let _prewarmKey = null;
 
-// Optional broker methods — present only if core/execution/broker.js has
-// the pre-warming patch. Safe to be undefined.
-function brokerSupportsPrewarm() {
+// Returns the broker instance, or null if unavailable. Wrapped because
+// brokerFactory might throw if the broker hasn't been initialized yet.
+function getBrokerSafe() {
   try {
-    const broker = require('../core/execution/brokerFactory').getBroker('deriv_cfd');
-    return !!(broker && typeof broker.prewarmProposal === 'function'
-                     && typeof broker.unprewarmProposal === 'function'
-                     && typeof broker.consumePrewarmedProposal === 'function');
-  } catch (_) { return false; }
+    return require('../core/execution/brokerFactory').getBroker('deriv_cfd') || null;
+  } catch (_) { return null; }
 }
 
-function prewarmKeyFor(body) {
-  const symbol = String(body.symbol || '').toUpperCase();
-  const side = String(body.side || '').toUpperCase();
-  const barrier = Number(body.barrier);
-  const stake = Number(body.stake);
-  const ticks = Number(body.ticks) || 1;
-  return `${symbol}|${side}|${barrier}|${stake}|${ticks}`;
-}
-
-async function startPrewarm(body) {
-  if (!brokerSupportsPrewarm()) return { success: false, available: false, error: 'broker does not support pre-warming yet' };
-
-  const key = prewarmKeyFor(body);
-  if (_prewarmKey === key && _prewarm && (Date.now() - _prewarm.at) < PREWARM_TTL_MS) {
-    return { success: true, available: true, key, reused: true };
-  }
-
-  // Cancel any existing pre-warm first
-  await stopPrewarm();
-
-  try {
-    const broker = require('../core/execution/brokerFactory').getBroker('deriv_cfd');
-    const contractType = String(body.side).toUpperCase() === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-    const result = await broker.prewarmProposal({
-      symbol: body.symbol,
-      contractType,
-      barrier: Number(body.barrier),
-      stake: Number(body.stake),
-      duration: Number(body.ticks) || 1,
-      durationUnit: 't',
-    });
-    _prewarmKey = key;
-    _prewarm = {
-      key,
-      proposalId: result.proposalId,
-      askPrice: result.askPrice,
-      spot: result.spot,
-      at: Date.now(),
-    };
-    // The broker keeps refreshing the underlying proposal; we refresh our
-    // snapshot from the broker every 250ms until consumed.
-    _prewarmTimer = setInterval(() => {
-      try {
-        const snap = broker.consumePrewarmedProposal();
-        if (snap && snap.proposalId) {
-          _prewarm = { key, proposalId: snap.proposalId, askPrice: snap.askPrice, spot: snap.spot, at: Date.now() };
-        }
-      } catch (_) {}
-    }, 250);
-    if (typeof _prewarmTimer.unref === 'function') _prewarmTimer.unref();
-    return { success: true, available: true, key };
-  } catch (err) {
-    _prewarm = null; _prewarmKey = null;
-    return { success: false, available: true, error: err.message };
-  }
-}
-
-async function stopPrewarm() {
-  if (_prewarmTimer) { clearInterval(_prewarmTimer); _prewarmTimer = null; }
-  _prewarm = null;
-  _prewarmKey = null;
-  if (brokerSupportsPrewarm()) {
-    try {
-      const broker = require('../core/execution/brokerFactory').getBroker('deriv_cfd');
-      await broker.unprewarmProposal();
-    } catch (_) {}
-  }
+// True when the broker has been upgraded with the pre-warming patch.
+// If the broker file hasn't been replaced, all four methods are absent
+// and this returns false — the trade endpoint degrades to the cold path.
+function brokerSupportsPrewarm(broker) {
+  return !!(broker
+    && typeof broker.prewarmProposal === 'function'
+    && typeof broker.buyPrewarmedProposal === 'function'
+    && typeof broker.consumePrewarmedProposal === 'function'
+    && typeof broker.unprewarmProposal === 'function');
 }
 
 // ============================================================
@@ -348,17 +277,11 @@ router.get('/digit/:symbol/signal', (req, res) => {
 });
 
 // ============================================================
-// 6. [FAST-PATH] Manual over/under — pre-warm proposal
+// 6. [FAST-PATH-PREWARM] Prewarm + unprewarm
 // ============================================================
-// Starts a background proposal subscription for the params provided.
-// The broker keeps the proposal refreshed (~250ms cadence) and we
-// snapshot the freshest ID + price. When /bots/manual/trade is called
-// within PREWARM_TTL_MS with the same params, the cached proposal is
-// consumed → one round-trip to Deriv skipped.
-//
-// Graceful: if broker has not been upgraded, returns
-//   { success: false, available: false, error: '...' }
-// and the frontend can ignore it. /bots/manual/trade still works.
+// startPrewarm: cache a ready-to-buy proposal on the broker side.
+// Frontend calls this after every config change so the next EXECUTE
+// click hits the fast path (~200-300ms instead of ~400-600ms).
 router.post('/bots/manual/prewarm', async (req, res) => {
   try {
     const body = req.body || {};
@@ -368,24 +291,48 @@ router.post('/bots/manual/prewarm', async (req, res) => {
     const stake = Number(body.stake);
     const ticks = Number(body.ticks) || 1;
 
-    if (!symbol) return res.status(400).json({ success: false, error: 'Missing symbol' });
-    if (side !== 'OVER' && side !== 'UNDER') return res.status(400).json({ success: false, error: 'side must be OVER or UNDER' });
-    if (!Number.isInteger(barrier) || barrier < 0 || barrier > 9) return res.status(400).json({ success: false, error: 'barrier must be integer 0-9' });
-    if (side === 'OVER' && barrier >= 9) return res.status(400).json({ success: false, error: 'OVER 9 impossible' });
-    if (side === 'UNDER' && barrier <= 0) return res.status(400).json({ success: false, error: 'UNDER 0 impossible' });
-    if (!Number.isFinite(stake) || stake < 0.35) return res.status(400).json({ success: false, error: 'stake must be >= 0.35' });
+    if (!symbol) return res.status(400).json({ success: false, available: false, error: 'Missing symbol' });
+    if (side !== 'OVER' && side !== 'UNDER') return res.status(400).json({ success: false, available: false, error: 'side must be OVER or UNDER' });
+    if (!Number.isInteger(barrier) || barrier < 0 || barrier > 9) return res.status(400).json({ success: false, available: false, error: 'barrier must be integer 0-9' });
+    if (side === 'OVER' && barrier >= 9) return res.status(400).json({ success: false, available: false, error: 'OVER 9 impossible' });
+    if (side === 'UNDER' && barrier <= 0) return res.status(400).json({ success: false, available: false, error: 'UNDER 0 impossible' });
+    if (!Number.isFinite(stake) || stake < 0.35) return res.status(400).json({ success: false, available: false, error: 'stake must be >= 0.35' });
 
-    const result = await startPrewarm({ symbol, side, barrier, stake, ticks });
-    return res.json(result);
+    const broker = getBrokerSafe();
+    if (!brokerSupportsPrewarm(broker)) {
+      return res.json({ success: false, available: false, error: 'broker does not support pre-warming' });
+    }
+
+    const contractType = side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+    const result = await broker.prewarmProposal({
+      symbol,
+      contractType,
+      barrier,
+      stake,
+      duration: ticks,
+      durationUnit: 't',
+    });
+
+    return res.json({
+      success: true,
+      available: true,
+      proposalId: result.proposalId,
+      askPrice: result.askPrice,
+      spot: result.spot,
+    });
   } catch (err) {
     logger.warn('[ManualTrade] prewarm failed:', err.message);
-    return res.status(200).json({ success: false, available: false, error: err.message });
+    return res.json({ success: false, available: true, error: err.message });
   }
 });
 
 router.post('/bots/manual/unprewarm', async (req, res) => {
   try {
-    await stopPrewarm();
+    const broker = getBrokerSafe();
+    if (!brokerSupportsPrewarm(broker)) {
+      return res.json({ success: true });
+    }
+    await broker.unprewarmProposal();
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -393,20 +340,15 @@ router.post('/bots/manual/unprewarm', async (req, res) => {
 });
 
 // ============================================================
-// 7. [FAST-PATH] Manual over/under — single-shot fire
+// 7. [FAST-PATH-PREWARM] Manual over/under — single-shot fire
 // ============================================================
-// Same public contract as before:
-//   Body: { symbol, side, barrier, stake, ticks }
-//   Returns: { success, contractId, entryPrice, side, barrier, stake, ticks }
-// or { success: false, error }
+// Body: { symbol, side, barrier, stake, ticks }
+// Response: { success, contractId, entryPrice, side, barrier, stake, ticks, fastPath }
 //
-// Internally:
-//   1. If a fresh pre-warmed proposal exists for the exact same params,
-//      use the fast path (broker.consumePrewarmedProposal → buy).
-//   2. Otherwise fall back to the cold path (contractService.placeContract).
+// fastPath: true  → used pre-warmed proposal (saved ~150-300ms)
+// fastPath: false → cold path (proposal request + buy request)
 //
-// The response is fired the moment we have contractId — logger.info runs
-// after res.json() so nothing blocks the network write.
+// Response is written FIRST, logging runs after — never blocks the wire.
 router.post('/bots/manual/trade', async (req, res) => {
   try {
     const body = req.body || {};
@@ -437,52 +379,36 @@ router.post('/bots/manual/trade', async (req, res) => {
     }
 
     const contractType = sideRaw === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-    const usePrewarm = _prewarm
-      && _prewarmKey === prewarmKeyFor({ symbol, side: sideRaw, barrier: barrierNum, stake: stakeNum, ticks: ticksNum })
-      && (Date.now() - _prewarm.at) < PREWARM_TTL_MS
-      && brokerSupportsPrewarm();
+    const broker = getBrokerSafe();
+    const canPrewarm = brokerSupportsPrewarm(broker);
 
-    let result;
+    let result = null;
     let fastPath = false;
 
-    if (usePrewarm) {
-      // ── FAST PATH: use the pre-warmed proposal ──
+    // ═══ FAST PATH — use pre-warmed proposal if cache is warm ═══
+    if (canPrewarm) {
       try {
-        const broker = require('../core/execution/brokerFactory').getBroker('deriv_cfd');
-        const snap = broker.consumePrewarmedProposal();
-        if (snap && snap.proposalId && snap.askPrice) {
-          result = await contractService.buyPrewarmedProposal({
-            symbol,
-            contractType,
-            barrier: barrierNum,
-            stake: stakeNum,
-            duration: ticksNum,
-            durationUnit: 't',
-            proposalId: snap.proposalId,
-            askPrice: snap.askPrice,
-            strategy: 'manual_over_under',
-            regimeCode: 'NEUTRAL',
-            entryThesis: {
-              botId: 'manual_over_under',
-              instanceId: 'manual-' + Date.now(),
-              reasons: [`MANUAL ${sideRaw} ${barrierNum} @ $${stakeNum} · ${ticksNum}t [FAST]`],
-              flip: 'NORMAL',
-              session: null,
-            },
-          });
+        const fastResult = await broker.buyPrewarmedProposal({
+          symbol,
+          contractType,
+          barrier: barrierNum,
+          stake: stakeNum,
+          duration: ticksNum,
+          durationUnit: 't',
+        });
+        if (fastResult && fastResult.contractId) {
+          result = fastResult;
           fastPath = true;
         }
       } catch (fastErr) {
-        // Fast path failed — fall through to cold path silently
-        logger.debug('[ManualTrade] prewarm consume failed, cold path:', fastErr.message);
+        // Fast path threw — fall back to cold path. Do NOT surface to user.
+        logger.warn(`[ManualTrade] prewarm buy failed (${fastErr.message}) — falling back to cold path`);
+        result = null;
       }
-      // Consume once
-      _prewarm = null;
-      _prewarmKey = null;
     }
 
+    // ═══ COLD PATH — original behavior ═══
     if (!result) {
-      // ── COLD PATH (unchanged behavior) ──
       result = await contractService.placeContract({
         symbol,
         contractType,
@@ -502,8 +428,8 @@ router.post('/bots/manual/trade', async (req, res) => {
       });
     }
 
-    // ── Fire the response immediately, log after ──
-    const response = {
+    // ── Fire response immediately ──
+    res.json({
       success: true,
       contractId: String(result.contractId),
       entryPrice: result.entryPrice != null ? result.entryPrice : null,
@@ -512,13 +438,12 @@ router.post('/bots/manual/trade', async (req, res) => {
       stake: stakeNum,
       ticks: ticksNum,
       fastPath,
-    };
-    res.json(response);
+    });
 
-    // Log after response is sent — never blocks the network write
+    // ── Log after response is on the wire ──
     logger.info(
       `[ManualTrade] ${sideRaw} ${barrierNum} @ $${stakeNum} × ${ticksNum}t on ${symbol} ` +
-      `→ ${result.contractId}${fastPath ? ' [FAST]' : ' [COLD]'}`
+      `→ ${result.contractId} ${fastPath ? '[FAST]' : '[COLD]'}`
     );
   } catch (err) {
     logger.error('[ManualTrade] fire failed:', err.message);
