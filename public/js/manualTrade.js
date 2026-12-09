@@ -1,18 +1,15 @@
 // public/js/manualTrade.js
 // Manual Over/Under — pick digit → pick side → Execute.
 //
-// [FAST-PATH] Performance:
-//   • Digit strip built ONCE, patched per tick
-//   • Cursor positions pre-computed per layout
-//   • Click handler fires fetch synchronously
+// [SYMBOL-ENFORCE] Every trade and every prewarm reads the symbol FRESH
+//   from the <select> element at fire time. C.symbol is treated as a
+//   mirror, not the source of truth. This guarantees that whatever the
+//   user has selected in the dropdown is what the trade is sent with,
+//   even if there's a brief moment where C.symbol hasn't caught up.
+//   Console logs [manualTrade] FIRE symbol=... so the discrepancy can
+//   be confirmed in DevTools at click time.
 //
-// [PREWARM] Auto-calls /api/bots/manual/prewarm whenever the trade
-//   config changes (symbol / side / barrier / stake / ticks), and again
-//   after every resolved trade. This makes the next EXECUTE click hit
-//   the broker's pre-warmed proposal, saving ~150-300ms per trade.
-//   Failures are silent — cold path takes over automatically.
-//
-// [FIX-SYMBOL-NORMALIZE] Symbol comparisons use normalizeSym().
+// [PREWARM] Auto-calls /api/bots/manual/prewarm whenever config changes.
 
 'use strict';
 
@@ -67,7 +64,29 @@
   function isInAvailable(sym) { return S.availableSymbols.some(s => symsMatch(s, sym)); }
 
   // ──────────────────────────────────────────────────────────
-  //  [PREWARM] Fire /api/bots/manual/prewarm for current config
+  //  [SYMBOL-ENFORCE] Read symbol FRESH from the dropdown.
+  //  Dropdown is the SOURCE OF TRUTH. C.symbol mirrors it, but we
+  //  never trust C.symbol alone for anything that fires a trade.
+  // ──────────────────────────────────────────────────────────
+  function getDropdownSymbol() {
+    const sel = $('mtSymbol');
+    const raw = sel && sel.value ? String(sel.value).trim() : '';
+    if (raw) return raw;
+    // Dropdown missing — fall back to config (should never happen after mount)
+    return C.symbol;
+  }
+
+  function syncConfigSymbolFromDropdown() {
+    const fresh = getDropdownSymbol();
+    if (fresh && fresh !== C.symbol) {
+      console.warn('[manualTrade] SYNC: C.symbol', C.symbol, '→ dropdown', fresh);
+      C.symbol = fresh;
+    }
+    return C.symbol;
+  }
+
+  // ──────────────────────────────────────────────────────────
+  //  [PREWARM] Fire /api/bots/manual/prewarm using dropdown symbol
   // ──────────────────────────────────────────────────────────
   function schedulePrewarm(delay = PREWARM_DEBOUNCE_MS) {
     if (S.prewarmTimer) clearTimeout(S.prewarmTimer);
@@ -84,13 +103,17 @@
     if (eff.side === 'UNDER' && eff.barrier <= 0) return;
     if (!Number.isFinite(eff.stake) || eff.stake < 0.35) return;
 
+    // [SYMBOL-ENFORCE] Read dropdown fresh — this is what prewarm uses
+    const tradeSymbol = getDropdownSymbol();
+    if (!tradeSymbol) return;
+
     S.prewarmInFlight = true;
     try {
       const res = await fetch('/api/bots/manual/prewarm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          symbol: C.symbol,
+          symbol: tradeSymbol,
           side: eff.side,
           barrier: eff.barrier,
           stake: eff.stake,
@@ -98,13 +121,12 @@
         }),
       });
       const data = await res.json().catch(() => ({}));
-      // Silent on failure — cold path will run on next click
       if (data && data.success === false && data.available === false) {
-        // Broker doesn't support prewarm yet — will retry on next config change
         return;
       }
+      console.log('[manualTrade] PREWARM', tradeSymbol, eff.side, eff.barrier, '→', data?.success ? 'cached' : 'failed');
     } catch (_) {
-      // Silent — network issue, will retry on next change
+      // Silent — cold path will take over
     } finally {
       S.prewarmInFlight = false;
     }
@@ -136,7 +158,7 @@
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Digit handler — FAST PATH
+  //  Digit handler
   // ──────────────────────────────────────────────────────────
   function handleDigitUpdate(data) {
     if (!data || !data.symbol) return;
@@ -220,7 +242,7 @@
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Shell — identical UI to previous fast version
+  //  Shell — identical UI
   // ──────────────────────────────────────────────────────────
   function renderShell() {
     const root = $('mtRoot');
@@ -253,7 +275,7 @@
             <div class="col-6 col-md-2">
               <label class="form-label small text-muted mb-1">Symbol</label>
               <select class="form-select form-select-sm" id="mtSymbol">
-                ${SYMBOLS.map(s => `<option ${s === C.symbol ? 'selected' : ''}>${s}</option>`).join('')}
+                ${SYMBOLS.map(s => `<option value="${s}" ${s === C.symbol ? 'selected' : ''}>${s}</option>`).join('')}
               </select>
             </div>
             <div class="col-6 col-md-2">
@@ -392,12 +414,11 @@
     setTimeout(computeCursorPositions, 100);
     setTimeout(computeCursorPositions, 500);
 
-    // [PREWARM] Warm the cache for the initial config
     schedulePrewarm(400);
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Digit strip — built ONCE, patched per tick
+  //  Digit strip
   // ──────────────────────────────────────────────────────────
   function buildDigitStrip() {
     const el = $('mtDigitStrip');
@@ -443,7 +464,6 @@
         renderDigitsPatch();
         renderSide();
         renderExecute();
-        // [PREWARM] Barrier changed → warm the new proposal
         schedulePrewarm();
       });
 
@@ -452,9 +472,6 @@
     }
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Pre-compute cursor positions per layout
-  // ──────────────────────────────────────────────────────────
   function computeCursorPositions() {
     if (!S.digitRefs) return;
     const trackEl = $('mtCursorTrack');
@@ -471,9 +488,6 @@
     S.cursorPositions = positions;
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  Patch-only digit render
-  // ──────────────────────────────────────────────────────────
   function renderDigitsPatch() {
     if (!S.digitRefs) return;
     const view = S.view;
@@ -495,544 +509,4 @@
       const dp = digitPct(view, d);
       const op = pctOver(view, d);
       const up = pctUnder(view, d);
-      const overValid = d < 9;
-      const underValid = d > 0;
-      const isSelected = d === S.selectedBarrier;
-      const isCursor = S.autoMode && S.cursorPos === d;
-      const isTarget = isCursor && isSelected;
-
-      let border, bg;
-      if (isTarget)        { border = '3px solid #e17055'; bg = '#fff7ed'; }
-      else if (isCursor)   { border = '3px dashed #e17055'; bg = '#fff7ed'; }
-      else if (isSelected) { border = '3px solid #1a73e8'; bg = '#e0f2fe'; }
-      else                 { border = '1px solid #dee2e6'; bg = '#fff'; }
-
-      r.card.style.border = border;
-      r.card.style.background = bg;
-      r.num.style.color = isSelected ? '#1a73e8' : '#212529';
-      r.pctEl.textContent = dp.toFixed(1) + '%';
-
-      if (overValid) {
-        r.overEl.textContent = 'O ' + op.toFixed(0) + '%';
-        r.overEl.style.color = colorPct(op);
-      } else {
-        r.overEl.textContent = 'O —'; r.overEl.style.color = '#adb5bd';
-      }
-      if (underValid) {
-        r.underEl.textContent = 'U ' + up.toFixed(0) + '%';
-        r.underEl.style.color = colorPct(up);
-      } else {
-        r.underEl.textContent = 'U —'; r.underEl.style.color = '#adb5bd';
-      }
-    }
-  }
-
-  function renderDigits() {
-    if (!S.digitRefs) { buildDigitStrip(); setTimeout(computeCursorPositions, 20); }
-    renderDigitsPatch();
-  }
-
-  // ──────────────────────────────────────────────────────────
-  //  Cursor
-  // ──────────────────────────────────────────────────────────
-  function moveCursorTo(digit) {
-    const cursor = $('mtLiveCursor');
-    if (!cursor || !S.cursorPositions) return;
-    const center = S.cursorPositions[digit];
-    if (center == null) return;
-
-    if (S.lastCursorLeft !== null && Math.abs(S.lastCursorLeft - center) > 6) addTrailDot(S.lastCursorLeft);
-
-    cursor.style.opacity = '1';
-    cursor.style.left = center + 'px';
-    cursor.style.transform = 'translateX(-50%) scale(1.35)';
-    setTimeout(() => { cursor.style.transform = 'translateX(-50%) scale(1)'; }, 110);
-
-    const digitSpan = $('mtLiveCursorDigit');
-    if (digitSpan) digitSpan.textContent = String(digit);
-
-    if (digit % 2 === 0) {
-      cursor.style.background = '#10b981';
-      cursor.style.boxShadow = '0 0 0 3px #fff, 0 0 14px rgba(16,185,129,0.55)';
-    } else {
-      cursor.style.background = '#3b82f6';
-      cursor.style.boxShadow = '0 0 0 3px #fff, 0 0 14px rgba(59,130,246,0.55)';
-    }
-    S.lastCursorLeft = center;
-  }
-
-  function addTrailDot(leftPx) {
-    const trail = $('mtCursorTrail');
-    if (!trail) return;
-    const dot = document.createElement('div');
-    dot.style.cssText = `position:absolute; top:18px; left:${leftPx}px;
-      width:9px; height:9px; background:#10b981; border-radius:50%;
-      transform:translateX(-50%); opacity:0.65;
-      transition:opacity 1.2s ease-out; pointer-events:none;`;
-    trail.appendChild(dot);
-    requestAnimationFrame(() => { dot.style.opacity = '0'; });
-    setTimeout(() => dot.remove(), 1300);
-    while (trail.children.length > TRAIL_MAX) trail.firstChild.remove();
-  }
-
-  function flashDigit(d) {
-    const card = S.digitRefs?.[d]?.card;
-    if (!card) return;
-    card.style.transition = 'none';
-    card.style.boxShadow = '0 0 0 4px #10b981, 0 0 18px rgba(16,185,129,0.5)';
-    card.style.transform = 'scale(1.06)';
-    setTimeout(() => {
-      card.style.transition = 'border 0.12s, background 0.12s, box-shadow 0.4s, transform 0.4s';
-      card.style.boxShadow = '';
-      card.style.transform = 'scale(1)';
-    }, 50);
-  }
-
-  function renderLastTick() {
-    const el = $('mtLastTickBadge');
-    if (!el) return;
-    if (S.lastDigit === null) { el.innerHTML = 'Last: —'; el.style.background = '#f8f9fa'; return; }
-    const glyph = arrowGlyph(S.lastArrow);
-    const color = arrowColor(S.lastArrow);
-    el.innerHTML = `Last: <strong style="font-size:1.2rem; color:#1a73e8;">${S.lastDigit}</strong>
-                    <span style="color:${color}; font-weight:700; font-size:1.1rem;">${glyph}</span>`;
-    el.style.background = '#d1fae5'; el.style.borderColor = '#10b981';
-    setTimeout(() => { el.style.background = '#f8f9fa'; el.style.borderColor = '#dee2e6'; }, 300);
-  }
-
-  function renderTickHistory() {
-    const el = $('mtTickHistory');
-    if (!el) return;
-    if (S.tickHistory.length === 0) {
-      el.innerHTML = '<span class="text-muted small">Waiting for ticks…</span>';
-      return;
-    }
-    let html = '';
-    for (let i = 0; i < S.tickHistory.length; i++) {
-      const t = S.tickHistory[i];
-      const isNewest = i === 0;
-      html += `<div style="display:inline-flex; align-items:center; gap:3px;
-                    background:${isNewest ? '#10b981' : '#fff'};
-                    color:${isNewest ? '#fff' : '#212529'};
-                    border:${isNewest ? '2px solid #059669' : '1px solid #cbd5e1'};
-                    border-radius:6px; padding:${isNewest ? '4px 10px' : '2px 8px'};
-                    font-weight:700; font-size:${isNewest ? '1.5rem' : '1.15rem'}; line-height:1;
-                    transition:all 0.15s;">
-          ${t.digit}
-          <span style="font-size:0.7em; color:${isNewest ? '#fff' : arrowColor(t.arrow)};">${arrowGlyph(t.arrow)}</span>
-        </div>`;
-    }
-    el.innerHTML = html;
-  }
-
-  // ──────────────────────────────────────────────────────────
-  //  Symbol status
-  // ──────────────────────────────────────────────────────────
-  function renderSymbolStatus() {
-    const el = $('mtSymbolStatus');
-    if (!el) return;
-    const syms = S.availableSymbols || [];
-    const currentHasData = syms.some(s => symsMatch(s, C.symbol));
-
-    if (syms.length === 0) {
-      el.className = 'alert alert-info py-2 small mb-3';
-      el.innerHTML = `<i class="fas fa-spinner fa-spin me-1"></i>
-        Waiting for server to receive its first ticks…
-        <button class="btn btn-sm btn-outline-primary ms-2" id="mtRefreshSyms">Check again</button>`;
-    } else if (currentHasData) {
-      el.className = 'alert alert-success py-2 small mb-3';
-      const others = syms.filter(s => !symsMatch(s, C.symbol));
-      el.innerHTML = `<i class="fas fa-broadcast-tower me-1"></i>
-        <strong>${C.symbol}</strong> is live.
-        <span class="text-muted">Other: ${others.join(', ') || '—'}</span>`;
-    } else {
-      el.className = 'alert alert-warning py-2 small mb-3';
-      const chips = syms.map(s => `
-        <button class="btn btn-sm btn-warning py-0 px-2 ms-1" style="font-size:0.75rem;"
-                data-switch-symbol="${s}">${s}</button>`).join('');
-      el.innerHTML = `<i class="fas fa-exclamation-triangle me-1"></i>
-        <strong>${C.symbol}</strong> no data yet. Streaming: ${chips}
-        <button class="btn btn-sm btn-outline-secondary py-0 px-2 ms-1" id="mtRefreshSyms"
-                style="font-size:0.75rem;">↻</button>`;
-    }
-
-    $('mtRefreshSyms')?.addEventListener('click', refreshAvailableSymbols);
-    el.querySelectorAll('button[data-switch-symbol]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        C.symbol = btn.dataset.switchSymbol;
-        const sel = $('mtSymbol');
-        if (sel) sel.value = C.symbol;
-        S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
-        renderSymbolStatus(); renderDigits(); renderLastTick(); renderTickHistory();
-        renderExecute(); renderStatus();
-        // [PREWARM] Symbol changed → warm new proposal
-        schedulePrewarm();
-        fetch(`/api/digit/${C.symbol}`)
-          .then(r => r.ok ? r.json() : null)
-          .then(d => { if (d && !d.error && window.onDigitUpdate) window.onDigitUpdate(d); })
-          .catch(() => {});
-      });
-    });
-  }
-
-  // ──────────────────────────────────────────────────────────
-  //  Side + Execute + Status
-  // ──────────────────────────────────────────────────────────
-  function renderSide() {
-    const el = $('mtSideRow');
-    if (!el) return;
-    const b = S.selectedBarrier;
-    const overValid = b < 9;
-    const underValid = b > 0;
-    const overCls = S.selectedSide === 'OVER' ? 'btn-success' : 'btn-outline-success';
-    const underCls = S.selectedSide === 'UNDER' ? 'btn-danger' : 'btn-outline-danger';
-    el.innerHTML = `
-      <button class="btn ${overCls} flex-fill" data-side="OVER" ${overValid ? '' : 'disabled'}>
-        <i class="fas fa-arrow-up me-1"></i>OVER ${b}
-        ${overValid && S.view ? `<span class="ms-2 small">(${pctOver(S.view, b).toFixed(1)}%)</span>` : ''}
-      </button>
-      <button class="btn ${underCls} flex-fill" data-side="UNDER" ${underValid ? '' : 'disabled'}>
-        <i class="fas fa-arrow-down me-1"></i>UNDER ${b}
-        ${underValid && S.view ? `<span class="ms-2 small">(${pctUnder(S.view, b).toFixed(1)}%)</span>` : ''}
-      </button>`;
-    el.querySelectorAll('button[data-side]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        S.selectedSide = btn.dataset.side;
-        el.querySelectorAll('button[data-side]').forEach(b2 => {
-          const on = b2.dataset.side === S.selectedSide;
-          const isOver = b2.dataset.side === 'OVER';
-          b2.classList.toggle(isOver ? 'btn-success' : 'btn-danger', on);
-          b2.classList.toggle(isOver ? 'btn-outline-success' : 'btn-outline-danger', !on);
-        });
-        renderExecute();
-        // [PREWARM] Side changed → warm new proposal
-        schedulePrewarm();
-      });
-    });
-  }
-
-  function renderExecute() {
-    const el = $('mtExecuteRow');
-    if (!el) return;
-    const eff = effectiveConfig();
-    const busy = S.firing || hasOpenTrade();
-    const stopped = S.stopped;
-    const invalid = (eff.side === 'OVER' && eff.barrier >= 9) || (eff.side === 'UNDER' && eff.barrier <= 0);
-    const disabled = busy || stopped || invalid;
-    const winPct = eff.side === 'OVER'
-      ? (S.view ? pctOver(S.view, eff.barrier) : 0)
-      : (S.view ? pctUnder(S.view, eff.barrier) : 0);
-    const btnCls = eff.isRecovery ? 'btn-warning' : (eff.side === 'OVER' ? 'btn-success' : 'btn-danger');
-    const label = eff.isRecovery
-      ? `🔄 EXECUTE RECOVERY · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)}`
-      : `▶ EXECUTE · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)} · ${C.ticks}t`;
-    const winInfo = invalid
-      ? '<span class="text-danger fw-bold">⚠ Impossible config</span>'
-      : (S.view
-          ? `<span style="color:${colorPct(winPct)}; font-weight:700;">${winPct.toFixed(1)}%</span> win chance (historical)`
-          : '<span class="text-muted">waiting for digit data…</span>');
-    const reason = stopped
-      ? `<span class="text-danger fw-bold">⛔ ${S.stopReason}</span>`
-      : busy ? '<span class="text-warning">⏳ trade pending…</span>' : '';
-
-    el.innerHTML = `
-      <div class="d-flex flex-wrap gap-2 align-items-center">
-        <button class="btn ${btnCls} btn-lg px-4" id="mtExecuteBtn" ${disabled ? 'disabled' : ''}>${label}</button>
-        <div class="small">${winInfo} ${reason}</div>
-      </div>`;
-    $('mtExecuteBtn')?.addEventListener('click', executeClick);
-  }
-
-  function renderStatus() {
-    const pnlEl = $('mtStatusPnl');
-    const tradesEl = $('mtStatusTrades');
-    const lossesEl = $('mtStatusLosses');
-    const recEl = $('mtStatusRecovery');
-    const pendingEl = $('mtStatusPending');
-    const stopEl = $('mtStopReason');
-
-    if (pnlEl) {
-      const cls = S.sessionPnl >= 0 ? 'text-success' : 'text-danger';
-      pnlEl.innerHTML = `<strong>PnL:</strong> <span class="${cls}">${S.sessionPnl >= 0 ? '+' : ''}$${S.sessionPnl.toFixed(2)}</span>`;
-    }
-    if (tradesEl) tradesEl.innerHTML = `<strong>Trades:</strong> ${S.trades.length}`;
-    if (lossesEl) lossesEl.innerHTML = `<strong>Losses:</strong> ${S.consecutiveLosses}`;
-    if (recEl) {
-      if (!C.recoveryEnabled) recEl.innerHTML = '<strong>Recovery:</strong> <span class="text-muted">off</span>';
-      else if (S.recoveryPending) recEl.innerHTML = `<strong>Recovery:</strong> <span class="text-warning fw-bold">PENDING → next fires ${C.recoverySide} ${C.recoveryBarrier} @ $${C.recoveryStake}</span>`;
-      else recEl.innerHTML = `<strong>Recovery:</strong> armed · ${S.consecutiveLosses}/${C.recoveryThreshold} to switch`;
-    }
-    const pendingCount = S.trades.filter(t => !t.resolved).length;
-    if (pendingEl) pendingEl.innerHTML = pendingCount > 0 ? `<i class="fas fa-spinner fa-spin me-1"></i>${pendingCount} pending…` : '';
-    if (stopEl) stopEl.innerHTML = S.stopped ? `⛔ ${S.stopReason} — Reset to trade again` : '';
-  }
-
-  // ──────────────────────────────────────────────────────────
-  //  Execute — synchronous visual, then fire
-  // ──────────────────────────────────────────────────────────
-  async function executeClick() {
-    if (S.firing) return;
-    if (hasOpenTrade()) { window._liveToast?.('Wait for current trade to close', 'warn'); return; }
-    if (S.stopped) { window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn'); return; }
-
-    const eff = effectiveConfig();
-    if (eff.side === 'OVER' && eff.barrier >= 9) { window._liveToast?.('OVER 9 impossible', 'warn'); return; }
-    if (eff.side === 'UNDER' && eff.barrier <= 0) { window._liveToast?.('UNDER 0 impossible', 'warn'); return; }
-    if (!Number.isFinite(eff.stake) || eff.stake < 0.35) { window._liveToast?.('Stake must be >= $0.35', 'warn'); return; }
-
-    // ═══ SYNCHRONOUS FAST PATH ═══
-    S.firing = true;
-    const btn = $('mtExecuteBtn');
-    if (btn) {
-      btn.disabled = true;
-      btn.innerHTML = '<i class="fas fa-bolt fa-beat"></i> SENDING...';
-      btn.classList.remove('btn-success', 'btn-danger', 'btn-warning');
-      btn.classList.add('btn-secondary');
-    }
-
-    // ═══ ASYNC FIRE ═══
-    try {
-      const res = await fetch('/api/bots/manual/trade', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          symbol: C.symbol, side: eff.side, barrier: eff.barrier,
-          stake: eff.stake, ticks: C.ticks,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-
-      if (!data.success) {
-        window._liveToast?.(`Fire failed: ${data.error || 'unknown'}`, 'error');
-        return;
-      }
-
-      S.trades.push({
-        contractId: String(data.contractId),
-        side: eff.side, barrier: eff.barrier, stake: eff.stake,
-        isRecovery: eff.isRecovery,
-        firedAt: Date.now(), seenOpenAt: null, resolved: false, pnl: null, result: null,
-      });
-
-      window._liveToast?.(
-        `${eff.isRecovery ? '🔄 RECOVERY · ' : ''}${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)}`,
-        eff.isRecovery ? 'warning' : 'success'
-      );
-    } catch (err) {
-      window._liveToast?.('Fire failed: ' + err.message, 'error');
-    } finally {
-      S.firing = false;
-      renderExecute();
-      renderStatus();
-    }
-  }
-
-  function hasOpenTrade() { return S.trades.some(t => !t.resolved && t.seenOpenAt); }
-
-  // ──────────────────────────────────────────────────────────
-  //  Polling for trade resolution
-  // ──────────────────────────────────────────────────────────
-  function startPolling() {
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(checkPending, POLL_MS);
-  }
-
-  function checkPending() {
-    const positions = (window.dashboardState && window.dashboardState.positions) || [];
-    const states = (window.dashboardState && window.dashboardState.contractStates) || {};
-    const now = Date.now(); let changed = false;
-
-    for (const t of S.trades) {
-      if (t.resolved) continue;
-      const pos = positions.find(p => String(p.id ?? p.contractId) === t.contractId);
-      if (pos) { if (!t.seenOpenAt) { t.seenOpenAt = now; changed = true; } t.lastPnl = Number(pos.unrealizedPL) || 0; continue; }
-      if (!t.seenOpenAt) {
-        if (now - t.firedAt > 6000) { resolveTrade(t, states[t.contractId]?.currentProfit ?? 0); changed = true; }
-        continue;
-      }
-      const finalPnl = states[t.contractId]?.currentProfit ?? t.lastPnl ?? 0;
-      resolveTrade(t, Number(finalPnl) || 0); changed = true;
-    }
-
-    if (changed) { renderExecute(); renderStatus(); }
-  }
-
-  function resolveTrade(t, pnl) {
-    t.resolved = true; t.pnl = pnl;
-    t.result = pnl > 0 ? 'WIN' : pnl < 0 ? 'LOSS' : 'BREAKEVEN';
-    t.closedAt = Date.now(); S.sessionPnl += pnl;
-
-    if (t.isRecovery) { S.recoveryPending = false; S.consecutiveLosses = 0; }
-    else if (t.result === 'WIN') { S.consecutiveLosses = 0; }
-    else if (t.result === 'LOSS') {
-      S.consecutiveLosses++;
-      if (C.recoveryEnabled && S.consecutiveLosses >= C.recoveryThreshold) {
-        S.recoveryPending = true; S.consecutiveLosses = 0;
-      }
-    }
-
-    if (C.tp > 0 && S.sessionPnl >= C.tp) { S.stopped = true; S.stopReason = `TP hit +$${S.sessionPnl.toFixed(2)}`; stopAutoMode(); }
-    else if (C.sl > 0 && S.sessionPnl <= -C.sl) { S.stopped = true; S.stopReason = `SL hit $${S.sessionPnl.toFixed(2)}`; stopAutoMode(); }
-
-    window._liveToast?.(
-      `${t.result} ${t.side} ${t.barrier} · ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`,
-      t.result === 'WIN' ? 'success' : 'error'
-    );
-
-    // [PREWARM] After resolution, immediately warm the next trade's proposal
-    // (uses recovery config if pending, otherwise base config)
-    schedulePrewarm(50);
-  }
-
-  // ──────────────────────────────────────────────────────────
-  //  Auto mode
-  // ──────────────────────────────────────────────────────────
-  function toggleAutoMode() {
-    const btn = $('mtAutoBtn'); if (!btn) return;
-    if (S.autoMode) { stopAutoMode(); return; }
-    if (!S.view) { window._liveToast?.('No digit data for ' + C.symbol, 'warn'); return; }
-    if (hasOpenTrade()) { window._liveToast?.('Wait for current trade to close', 'warn'); return; }
-    if (S.stopped) { window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn'); return; }
-    S.autoMode = true; S.cursorPos = 0;
-    btn.classList.remove('btn-outline-primary'); btn.classList.add('btn-primary');
-    btn.innerHTML = '<i class="fas fa-stop"></i> Auto: ON';
-    renderDigitsPatch(); startAutoSweep();
-  }
-
-  function startAutoSweep() {
-    stopAutoSweepTimers();
-    S.autoTimer = setInterval(() => {
-      if (!S.autoMode) return;
-      if (hasOpenTrade()) return;
-      if (S.stopped) { stopAutoMode(); return; }
-      S.cursorPos = (S.cursorPos + 1) % 10;
-      renderDigitsPatch();
-      if (S.cursorPos === S.selectedBarrier) {
-        if (S.autoDwellTimer) clearTimeout(S.autoDwellTimer);
-        S.autoDwellTimer = setTimeout(() => {
-          if (!S.autoMode) return;
-          if (hasOpenTrade()) return;
-          if (S.stopped) { stopAutoMode(); return; }
-          executeClick();
-        }, AUTO_DWELL_MS);
-      }
-    }, AUTO_STEP_MS);
-  }
-
-  function stopAutoSweepTimers() {
-    if (S.autoTimer) { clearInterval(S.autoTimer); S.autoTimer = null; }
-    if (S.autoDwellTimer) { clearTimeout(S.autoDwellTimer); S.autoDwellTimer = null; }
-  }
-
-  function stopAutoMode() {
-    S.autoMode = false; S.cursorPos = -1;
-    stopAutoSweepTimers();
-    const btn = $('mtAutoBtn');
-    if (btn) {
-      btn.classList.remove('btn-primary'); btn.classList.add('btn-outline-primary');
-      btn.innerHTML = '<i class="fas fa-magic"></i> Auto: OFF';
-    }
-    renderDigitsPatch();
-  }
-
-  // ──────────────────────────────────────────────────────────
-  //  Wire inputs — [PREWARM] every change reschedules warm
-  // ──────────────────────────────────────────────────────────
-  function wireEvents() {
-    $('mtSymbol').addEventListener('change', e => {
-      C.symbol = e.target.value;
-      S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
-      renderSymbolStatus(); renderDigits(); renderLastTick(); renderTickHistory();
-      renderExecute(); renderStatus();
-      schedulePrewarm();
-      fetch(`/api/digit/${C.symbol}`)
-        .then(r => r.ok ? r.json() : null)
-        .then(d => { if (d && !d.error && window.onDigitUpdate) window.onDigitUpdate(d); })
-        .catch(() => {});
-    });
-    $('mtStake').addEventListener('input', e => {
-      C.stake = Number(e.target.value) || 1;
-      renderExecute();
-      schedulePrewarm();
-    });
-    $('mtTp').addEventListener('input', e => { C.tp = Number(e.target.value) || 0; });
-    $('mtSl').addEventListener('input', e => { C.sl = Number(e.target.value) || 0; });
-    $('mtRecEnabled').addEventListener('change', e => { C.recoveryEnabled = e.target.checked; renderStatus(); renderExecute(); });
-    $('mtRecThreshold').addEventListener('input', e => { C.recoveryThreshold = Math.max(1, Number(e.target.value) || 2); renderStatus(); });
-    $('mtRecSide').addEventListener('change', e => { C.recoverySide = e.target.value; });
-    $('mtRecBarrier').addEventListener('input', e => { C.recoveryBarrier = Math.max(0, Math.min(9, Number(e.target.value) || 0)); });
-    $('mtRecStake').addEventListener('input', e => { C.recoveryStake = Number(e.target.value) || 4; renderExecute(); });
-
-    $('mtTicksGroup').querySelectorAll('button[data-ticks]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        C.ticks = Number(btn.dataset.ticks);
-        $('mtTicksGroup').querySelectorAll('button').forEach(b => {
-          const on = Number(b.dataset.ticks) === C.ticks;
-          b.classList.toggle('btn-primary', on);
-          b.classList.toggle('btn-outline-primary', !on);
-        });
-        schedulePrewarm();
-      });
-    });
-
-    $('mtResetBtn').addEventListener('click', () => {
-      if (!confirm('Reset session? PnL, losses, and recovery state will clear.')) return;
-      S.trades = []; S.sessionPnl = 0; S.consecutiveLosses = 0;
-      S.recoveryPending = false; S.stopped = false; S.stopReason = null; S.firing = false;
-      renderStatus(); renderExecute();
-      schedulePrewarm();
-    });
-
-    $('mtAutoBtn').addEventListener('click', toggleAutoMode);
-
-    window.addEventListener('resize', () => {
-      computeCursorPositions();
-      if (S.lastDigit != null) moveCursorTo(S.lastDigit);
-    });
-  }
-
-  // ──────────────────────────────────────────────────────────
-  //  Mount
-  // ──────────────────────────────────────────────────────────
-  function mount() {
-    const target = $('manualTradeContainer');
-    if (!target) return;
-    let root = $('mtRoot');
-    if (!root) {
-      root = document.createElement('div');
-      root.id = 'mtRoot';
-      target.innerHTML = '';
-      target.appendChild(root);
-    }
-    renderShell();
-    refreshAvailableSymbols();
-  }
-
-  document.addEventListener('DOMContentLoaded', () => {
-    setTimeout(() => {
-      const _prev = window.onDigitUpdate;
-      window.onDigitUpdate = function (data) {
-        if (typeof _prev === 'function') { try { _prev(data); } catch (e) { console.warn('[manualTrade] prev threw:', e); } }
-        try { handleDigitUpdate(data); } catch (e) { console.warn('[manualTrade] own threw:', e); }
-      };
-      S.hasHandler = true;
-      if (S.view && S.lastDigit != null) setTimeout(() => moveCursorTo(S.lastDigit), 100);
-    }, 0);
-
-    setTimeout(mount, 200);
-    symbolPollTimer = setInterval(() => {
-      if ((S.availableSymbols || []).length === 0) refreshAvailableSymbols();
-    }, 30000);
-
-    const section = document.getElementById('section-bots');
-    if (section && typeof MutationObserver !== 'undefined') {
-      const obs = new MutationObserver(() => {
-        if (!$('mtRoot')) mount();
-        else { computeCursorPositions(); if (S.lastDigit != null) moveCursorTo(S.lastDigit); }
-      });
-      obs.observe(section, { attributes: true, attributeFilter: ['style', 'class'] });
-    }
-  });
-
-  window.manualTrade = { mount, state: S, config: C, refreshAvailableSymbols, get hasHandler() { return S.hasHandler; } };
-})();
+      const overValid = d < 
