@@ -1,12 +1,20 @@
 // public/js/manualTrade.js
 // Manual Over/Under — pick digit → pick side → Execute.
 //
-// [FIX-SYMBOL-RESPECT] The user's symbol choice is NEVER auto-changed.
-//   If the selected symbol has no data, the banner clearly says so and
-//   offers clickable chips for symbols that DO have data. User chooses.
+// [FIX-SYMBOL-NORMALIZE] The digit analyzer normalizes every symbol
+//   before emitting (frxEURUSD→EURUSD, R_100→R100). The manual trader's
+//   dropdown holds the raw Deriv symbols (EURUSD, R_100). Everywhere we
+//   compared view.symbol === C.symbol with strict .toUpperCase() equality,
+//   synthetics silently failed because 'R100' !== 'R_100'. This file now
+//   routes every comparison through normalizeSym(), so all 12 volatility
+//   indices (R_10–R_100) and the 1HZ variants work identically to FX.
 //
-// [FIX-CHAIN] window.onDigitUpdate is installed inside DOMContentLoaded
-//   with setTimeout(0), chaining AFTER digits.js has set its own.
+//   The available-symbols tracking, the "Streaming:" chips, and the
+//   current-symbol-live check all now map /api/digit keys back to the
+//   proper dropdown value before display.
+//
+// [FIX-CHAIN] window.onDigitUpdate chained inside DOMContentLoaded with
+//   setTimeout(0), so it installs AFTER digits.js and both handlers run.
 
 'use strict';
 
@@ -25,16 +33,49 @@
     stopped: false, stopReason: null, firing: false,
     autoMode: false, cursorPos: -1, autoTimer: null, autoDwellTimer: null,
     lastCursorLeft: null, hasHandler: false,
-    availableSymbols: [],   // tracks which symbols have live data
+    availableSymbols: [],   // display symbols, matched from /api/digit
   };
 
-  const SYMBOLS = ['1HZ10V','1HZ25V','1HZ50V','1HZ75V','1HZ100V','1HZ150V','1HZ250V','R_10','R_25','R_50','R_75','R_100','EURUSD','GBPUSD','USDJPY'];
+  const SYMBOLS = [
+    '1HZ10V','1HZ25V','1HZ50V','1HZ75V','1HZ100V','1HZ150V','1HZ250V',
+    'R_10','R_25','R_50','R_75','R_100',
+    'EURUSD','GBPUSD','USDJPY',
+  ];
   const TICK_PRESETS = [1, 2, 3, 5, 10];
   const POLL_MS = 800, AUTO_STEP_MS = 180, AUTO_DWELL_MS = 250;
   const TICK_HISTORY_MAX = 20, TRAIL_MAX = 8;
 
   let pollTimer = null;
   function $(id) { return document.getElementById(id); }
+
+  // ──────────────────────────────────────────────────────────
+  //  [FIX-SYMBOL-NORMALIZE] Shared helper — mirrors the server
+  //  analyzer's normalizeSymbol. Used for EVERY symbol comparison
+  //  in this file so R_100 / R100, 1HZ100V / 1hz100v, etc. match.
+  // ──────────────────────────────────────────────────────────
+  function normalizeSym(sym) {
+    return String(sym || '')
+      .replace(/^frx/i, '')
+      .replace(/[/\-_]/g, '')
+      .toUpperCase();
+  }
+  function symsMatch(a, b) {
+    if (!a || !b) return false;
+    return normalizeSym(a) === normalizeSym(b);
+  }
+  // Map a normalized /api/digit key back to the display symbol from SYMBOLS.
+  // If the key doesn't match any known symbol, fall back to the raw key so
+  // the user still sees SOMETHING in the "Streaming:" list.
+  function toDisplaySymbol(rawKey) {
+    const norm = normalizeSym(rawKey);
+    for (const s of SYMBOLS) {
+      if (normalizeSym(s) === norm) return s;
+    }
+    return rawKey;
+  }
+  function isInAvailable(sym) {
+    return S.availableSymbols.some(s => symsMatch(s, sym));
+  }
 
   // ──────────────────────────────────────────────────────────
   //  Fetch /api/digit to know what's streaming
@@ -44,10 +85,19 @@
       const res = await fetch('/api/digit');
       if (!res.ok) return;
       const views = await res.json();
-      const syms = Object.keys(views || {})
-        .filter(k => views[k] && Number(views[k].sampleSize) > 0)
-        .sort();
-      S.availableSymbols = syms;
+      const seen = new Set();
+      const list = [];
+      for (const k of Object.keys(views || {})) {
+        const v = views[k];
+        if (!v || !(Number(v.sampleSize) > 0)) continue;
+        const disp = toDisplaySymbol(k);
+        const norm = normalizeSym(disp);
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        list.push(disp);
+      }
+      list.sort();
+      S.availableSymbols = list;
       renderSymbolStatus();
     } catch (e) {
       console.warn('[manualTrade] refreshAvailableSymbols failed:', e);
@@ -59,16 +109,19 @@
   // ──────────────────────────────────────────────────────────
   function handleDigitUpdate(data) {
     if (!data || !data.symbol) return;
-    const sym = String(data.symbol).toUpperCase();
 
-    // Track live symbols passively as they arrive
-    if (Number(data.sampleSize) > 0 && !S.availableSymbols.includes(sym)) {
-      S.availableSymbols.push(sym);
-      S.availableSymbols.sort();
-      renderSymbolStatus();
+    // [FIX-SYMBOL-NORMALIZE] Track live symbols as they arrive
+    if (Number(data.sampleSize) > 0 && !isInAvailable(data.symbol)) {
+      const disp = toDisplaySymbol(data.symbol);
+      if (!isInAvailable(disp)) {
+        S.availableSymbols.push(disp);
+        S.availableSymbols.sort();
+        renderSymbolStatus();
+      }
     }
 
-    if (sym !== String(C.symbol).toUpperCase()) return;
+    // [FIX-SYMBOL-NORMALIZE] Normalized match — was strict equality before
+    if (!symsMatch(data.symbol, C.symbol)) return;
 
     S.view = data;
     const incomingDigit = Number(data.currentDigit);
@@ -309,15 +362,14 @@
   }
 
   // ──────────────────────────────────────────────────────────
-  //  [FIX-SYMBOL-RESPECT] Symbol status — clear, no auto-change
+  //  Symbol status — clear, no auto-change
   // ──────────────────────────────────────────────────────────
   function renderSymbolStatus() {
     const el = $('mtSymbolStatus');
     if (!el) return;
 
     const syms = S.availableSymbols || [];
-    const currentSym = String(C.symbol).toUpperCase();
-    const currentHasData = syms.includes(currentSym);
+    const currentHasData = syms.some(s => symsMatch(s, C.symbol));
 
     if (syms.length === 0) {
       el.className = 'alert alert-info py-2 small mb-3';
@@ -326,16 +378,17 @@
         <button class="btn btn-sm btn-outline-primary ms-2" id="mtRefreshSyms">Check again</button>`;
     } else if (currentHasData) {
       el.className = 'alert alert-success py-2 small mb-3';
+      const others = syms.filter(s => !symsMatch(s, C.symbol));
       el.innerHTML = `<i class="fas fa-broadcast-tower me-1"></i>
-        <strong>${currentSym}</strong> is live.
-        <span class="text-muted">Other streaming: ${syms.filter(s => s !== currentSym).join(', ') || '—'}</span>`;
+        <strong>${C.symbol}</strong> is live.
+        <span class="text-muted">Other streaming: ${others.join(', ') || '—'}</span>`;
     } else {
       el.className = 'alert alert-warning py-2 small mb-3';
       const chips = syms.map(s => `
         <button class="btn btn-sm btn-warning py-0 px-2 ms-1" style="font-size:0.75rem;"
                 data-switch-symbol="${s}">${s}</button>`).join('');
       el.innerHTML = `<i class="fas fa-exclamation-triangle me-1"></i>
-        <strong>${currentSym}</strong> has no tick data yet. Streaming: ${chips}
+        <strong>${C.symbol}</strong> has no tick data yet. Streaming: ${chips}
         <button class="btn btn-sm btn-outline-secondary py-0 px-2 ms-1" id="mtRefreshSyms"
                 style="font-size:0.75rem;">↻</button>`;
     }
@@ -352,9 +405,11 @@
         renderSymbolStatus(); renderDigitsPlaceholder();
         renderLastTick(); renderTickHistory();
         renderExecute(); renderStatus();
-        // Fetch once in case this symbol has historical data not yet pushed
-        fetch(`/api/digit/${C.symbol}`).then(r => r.ok ? r.json() : null)
-          .then(d => { if (d && window.onDigitUpdate) window.onDigitUpdate(d); })
+        // Fetch this symbol's current state from the server (endpoint handles
+        // the symbol name internally — the analyzer normalizes it on the way in)
+        fetch(`/api/digit/${C.symbol}`)
+          .then(r => r.ok ? r.json() : null)
+          .then(d => { if (d && !d.error && window.onDigitUpdate) window.onDigitUpdate(d); })
           .catch(() => {});
       });
     });
@@ -366,9 +421,9 @@
       S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
       renderSymbolStatus(); renderDigitsPlaceholder(); renderLastTick(); renderTickHistory();
       renderExecute(); renderStatus();
-      // Fetch this symbol's current state (in case backend has historical ticks)
-      fetch(`/api/digit/${C.symbol}`).then(r => r.ok ? r.json() : null)
-        .then(d => { if (d && window.onDigitUpdate) window.onDigitUpdate(d); })
+      fetch(`/api/digit/${C.symbol}`)
+        .then(r => r.ok ? r.json() : null)
+        .then(d => { if (d && !d.error && window.onDigitUpdate) window.onDigitUpdate(d); })
         .catch(() => {});
     });
     $('mtStake').addEventListener('input', e => { C.stake = Number(e.target.value) || 1; renderExecute(); });
@@ -503,13 +558,12 @@
   function renderDigitsPlaceholder() {
     const el = $('mtDigitStrip');
     if (!el) return;
-    const sym = C.symbol;
-    const has = S.availableSymbols.includes(String(sym).toUpperCase());
+    const has = isInAvailable(C.symbol);
     el.innerHTML = `
       <div class="text-muted small p-3 w-100 text-center">
         ${has
-          ? `Waiting for next tick on <strong>${sym}</strong>…`
-          : `No data for <strong>${sym}</strong> — see banner above for live symbols`}
+          ? `Waiting for next tick on <strong>${C.symbol}</strong>…`
+          : `No data for <strong>${C.symbol}</strong> — see banner above for live symbols`}
       </div>`;
   }
 
