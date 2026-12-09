@@ -1,15 +1,18 @@
 // public/js/manualTrade.js
 // Manual Over/Under — pick digit → pick side → Execute.
 //
-// [FAST-PATH] Performance rewrite, no new UI:
-//   • Digit strip built ONCE, patched per tick (no innerHTML rebuild)
-//   • Cursor positions pre-computed once per layout (no getBoundingClientRect per tick)
-//   • Click handlers fire the fetch in the SAME frame — button feedback is synchronous
-//   • Side and barrier changes update synchronously, no render chain
-//   • renderStatus() no longer runs on every tick
+// [FAST-PATH] Performance:
+//   • Digit strip built ONCE, patched per tick
+//   • Cursor positions pre-computed per layout
+//   • Click handler fires fetch synchronously
 //
-// [FIX-SYMBOL-NORMALIZE] All symbol comparisons go through normalizeSym()
-//   so R_100/R100, 1HZ100V/1hz100v match. FX and synthetics identical.
+// [PREWARM] Auto-calls /api/bots/manual/prewarm whenever the trade
+//   config changes (symbol / side / barrier / stake / ticks), and again
+//   after every resolved trade. This makes the next EXECUTE click hit
+//   the broker's pre-warmed proposal, saving ~150-300ms per trade.
+//   Failures are silent — cold path takes over automatically.
+//
+// [FIX-SYMBOL-NORMALIZE] Symbol comparisons use normalizeSym().
 
 'use strict';
 
@@ -31,6 +34,8 @@
     availableSymbols: [],
     digitRefs: null,
     cursorPositions: null,
+    prewarmTimer: null,
+    prewarmInFlight: false,
   };
 
   const SYMBOLS = [
@@ -41,6 +46,7 @@
   const TICK_PRESETS = [1, 2, 3, 5, 10];
   const POLL_MS = 800, AUTO_STEP_MS = 180, AUTO_DWELL_MS = 250;
   const TICK_HISTORY_MAX = 20, TRAIL_MAX = 8;
+  const PREWARM_DEBOUNCE_MS = 200;
 
   let pollTimer = null;
   let symbolPollTimer = null;
@@ -59,6 +65,50 @@
     return rawKey;
   }
   function isInAvailable(sym) { return S.availableSymbols.some(s => symsMatch(s, sym)); }
+
+  // ──────────────────────────────────────────────────────────
+  //  [PREWARM] Fire /api/bots/manual/prewarm for current config
+  // ──────────────────────────────────────────────────────────
+  function schedulePrewarm(delay = PREWARM_DEBOUNCE_MS) {
+    if (S.prewarmTimer) clearTimeout(S.prewarmTimer);
+    S.prewarmTimer = setTimeout(firePrewarm, delay);
+  }
+
+  async function firePrewarm() {
+    if (S.prewarmInFlight) return;
+    if (S.stopped) return;
+    if (hasOpenTrade()) return;
+
+    const eff = effectiveConfig();
+    if (eff.side === 'OVER' && eff.barrier >= 9) return;
+    if (eff.side === 'UNDER' && eff.barrier <= 0) return;
+    if (!Number.isFinite(eff.stake) || eff.stake < 0.35) return;
+
+    S.prewarmInFlight = true;
+    try {
+      const res = await fetch('/api/bots/manual/prewarm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: C.symbol,
+          side: eff.side,
+          barrier: eff.barrier,
+          stake: eff.stake,
+          ticks: C.ticks,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      // Silent on failure — cold path will run on next click
+      if (data && data.success === false && data.available === false) {
+        // Broker doesn't support prewarm yet — will retry on next config change
+        return;
+      }
+    } catch (_) {
+      // Silent — network issue, will retry on next change
+    } finally {
+      S.prewarmInFlight = false;
+    }
+  }
 
   // ──────────────────────────────────────────────────────────
   //  Server symbol discovery
@@ -125,7 +175,6 @@
 
     if (!$('mtRoot')) return;
 
-    // Patch-only update — no innerHTML
     if (S.digitRefs) renderDigitsPatch();
     else renderDigits();
 
@@ -171,7 +220,7 @@
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Shell — same UI as before, no additions
+  //  Shell — identical UI to previous fast version
   // ──────────────────────────────────────────────────────────
   function renderShell() {
     const root = $('mtRoot');
@@ -342,10 +391,13 @@
     if (S.view) renderDigits();
     setTimeout(computeCursorPositions, 100);
     setTimeout(computeCursorPositions, 500);
+
+    // [PREWARM] Warm the cache for the initial config
+    schedulePrewarm(400);
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Build digit strip ONCE, cache references
+  //  Digit strip — built ONCE, patched per tick
   // ──────────────────────────────────────────────────────────
   function buildDigitStrip() {
     const el = $('mtDigitStrip');
@@ -391,6 +443,8 @@
         renderDigitsPatch();
         renderSide();
         renderExecute();
+        // [PREWARM] Barrier changed → warm the new proposal
+        schedulePrewarm();
       });
 
       el.appendChild(card);
@@ -399,7 +453,7 @@
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Pre-compute cursor positions ONCE per layout
+  //  Pre-compute cursor positions per layout
   // ──────────────────────────────────────────────────────────
   function computeCursorPositions() {
     if (!S.digitRefs) return;
@@ -418,7 +472,7 @@
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Patch-only digit render (no innerHTML)
+  //  Patch-only digit render
   // ──────────────────────────────────────────────────────────
   function renderDigitsPatch() {
     if (!S.digitRefs) return;
@@ -473,14 +527,13 @@
     }
   }
 
-  // Full render fallback (only when refs missing)
   function renderDigits() {
     if (!S.digitRefs) { buildDigitStrip(); setTimeout(computeCursorPositions, 20); }
     renderDigitsPatch();
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Cursor — uses cached positions
+  //  Cursor
   // ──────────────────────────────────────────────────────────
   function moveCursorTo(digit) {
     const cursor = $('mtLiveCursor');
@@ -612,6 +665,8 @@
         S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
         renderSymbolStatus(); renderDigits(); renderLastTick(); renderTickHistory();
         renderExecute(); renderStatus();
+        // [PREWARM] Symbol changed → warm new proposal
+        schedulePrewarm();
         fetch(`/api/digit/${C.symbol}`)
           .then(r => r.ok ? r.json() : null)
           .then(d => { if (d && !d.error && window.onDigitUpdate) window.onDigitUpdate(d); })
@@ -643,7 +698,6 @@
     el.querySelectorAll('button[data-side]').forEach(btn => {
       btn.addEventListener('click', () => {
         S.selectedSide = btn.dataset.side;
-        // Sync visual update
         el.querySelectorAll('button[data-side]').forEach(b2 => {
           const on = b2.dataset.side === S.selectedSide;
           const isOver = b2.dataset.side === 'OVER';
@@ -651,6 +705,8 @@
           b2.classList.toggle(isOver ? 'btn-outline-success' : 'btn-outline-danger', !on);
         });
         renderExecute();
+        // [PREWARM] Side changed → warm new proposal
+        schedulePrewarm();
       });
     });
   }
@@ -712,7 +768,7 @@
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Execute click — synchronous visual, then fire
+  //  Execute — synchronous visual, then fire
   // ──────────────────────────────────────────────────────────
   async function executeClick() {
     if (S.firing) return;
@@ -724,7 +780,7 @@
     if (eff.side === 'UNDER' && eff.barrier <= 0) { window._liveToast?.('UNDER 0 impossible', 'warn'); return; }
     if (!Number.isFinite(eff.stake) || eff.stake < 0.35) { window._liveToast?.('Stake must be >= $0.35', 'warn'); return; }
 
-    // ═══ SYNCHRONOUS FAST PATH — visual feedback in <1ms ═══
+    // ═══ SYNCHRONOUS FAST PATH ═══
     S.firing = true;
     const btn = $('mtExecuteBtn');
     if (btn) {
@@ -822,6 +878,10 @@
       `${t.result} ${t.side} ${t.barrier} · ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`,
       t.result === 'WIN' ? 'success' : 'error'
     );
+
+    // [PREWARM] After resolution, immediately warm the next trade's proposal
+    // (uses recovery config if pending, otherwise base config)
+    schedulePrewarm(50);
   }
 
   // ──────────────────────────────────────────────────────────
@@ -876,7 +936,7 @@
   }
 
   // ──────────────────────────────────────────────────────────
-  //  Wire inputs
+  //  Wire inputs — [PREWARM] every change reschedules warm
   // ──────────────────────────────────────────────────────────
   function wireEvents() {
     $('mtSymbol').addEventListener('change', e => {
@@ -884,12 +944,17 @@
       S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
       renderSymbolStatus(); renderDigits(); renderLastTick(); renderTickHistory();
       renderExecute(); renderStatus();
+      schedulePrewarm();
       fetch(`/api/digit/${C.symbol}`)
         .then(r => r.ok ? r.json() : null)
         .then(d => { if (d && !d.error && window.onDigitUpdate) window.onDigitUpdate(d); })
         .catch(() => {});
     });
-    $('mtStake').addEventListener('input', e => { C.stake = Number(e.target.value) || 1; renderExecute(); });
+    $('mtStake').addEventListener('input', e => {
+      C.stake = Number(e.target.value) || 1;
+      renderExecute();
+      schedulePrewarm();
+    });
     $('mtTp').addEventListener('input', e => { C.tp = Number(e.target.value) || 0; });
     $('mtSl').addEventListener('input', e => { C.sl = Number(e.target.value) || 0; });
     $('mtRecEnabled').addEventListener('change', e => { C.recoveryEnabled = e.target.checked; renderStatus(); renderExecute(); });
@@ -906,6 +971,7 @@
           b.classList.toggle('btn-primary', on);
           b.classList.toggle('btn-outline-primary', !on);
         });
+        schedulePrewarm();
       });
     });
 
@@ -914,6 +980,7 @@
       S.trades = []; S.sessionPnl = 0; S.consecutiveLosses = 0;
       S.recoveryPending = false; S.stopped = false; S.stopReason = null; S.firing = false;
       renderStatus(); renderExecute();
+      schedulePrewarm();
     });
 
     $('mtAutoBtn').addEventListener('click', toggleAutoMode);
