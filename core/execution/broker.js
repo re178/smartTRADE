@@ -36,6 +36,12 @@
 //           behavior changed. Cache TTL = 5s. Proposal IDs are single-use, so
 //           cache is consumed on successful buy. Falls back cleanly when cache
 //           is missing, stale, or params don't match.
+// [RULE-SET-2] prewarmProposal now extracts and returns `payout` from the
+//           Deriv proposal response. This enables break-even probability
+//           calculations for Rule Set 2 strategies A/B/C/D. Payout value is
+//           cached alongside proposalId/askPrice/spot and returned to the
+//           caller. If Deriv does not include a payout field, it falls back
+//           to null (frontend uses hardcoded table). No other behavior changed.
 
 const WebSocket = require('ws');
 const axios = require('axios');
@@ -84,7 +90,6 @@ const MIN_LIMIT_ORDER_AMOUNT = 0.01;
 const RECONCILE_BUY_LOOKBACK_MS = 60_000;
 const RECONCILE_BUY_GRACE_MS = 2000;
 
-// [FAST-PATH-PREWARM] How long a cached proposal remains usable
 const PREWARM_TTL_MS = 5000;
 
 function generateRequestId() { return ++_requestCounter; }
@@ -362,7 +367,6 @@ class DerivBroker extends EventEmitter {
     this._tradeReconcileTimer = null;
     this._lastOrphanSweepAt = null;
 
-    // [FAST-PATH-PREWARM] Cached proposal for fast buy
     this._prewarmedProposal = null;
 
     this.metrics = {
@@ -711,9 +715,6 @@ class DerivBroker extends EventEmitter {
         else { this.metrics.requestsSent++; p.resolve(msg); }
         handled = true;
       }
-      // ─────────────────────────────────────────────────────────────
-      // [FIX-SYNTHETIC-TICKS] Handle FX (bid/ask) AND synthetics (quote).
-      // ─────────────────────────────────────────────────────────────
       if (msg.msg_type === 'tick' && msg.tick) {
         const tick = msg.tick;
         const bid = tick.bid != null ? parseFloat(tick.bid) : null;
@@ -1905,39 +1906,7 @@ class DerivBroker extends EventEmitter {
   }
 
   // ══════════════════════════════════════════════════════════════
-  // [FAST-PATH-PREWARM] Proposal pre-warming — the four methods
-  // that save ~150ms per trade when the frontend warms first.
-  //
-  //   prewarmProposal(params)
-  //     One-shot proposal request. Caches {id, askPrice, spot} for
-  //     up to 5s. Safe to call repeatedly — replaces the cache each
-  //     time. Returns {proposalId, askPrice, spot} or throws.
-  //
-  //   consumePrewarmedProposal()
-  //     Peek-only. Returns the cached snapshot if fresh, does NOT
-  //     delete. Returns null if cache is empty or stale. Every
-  //     consumer can safely call this any number of times.
-  //
-  //   unprewarmProposal()
-  //     Clears the cache. Called on disconnect, symbol change, or
-  //     when the frontend closes the manual trader.
-  //
-  //   buyPrewarmedProposal(params)
-  //     Attempts an immediate buy using the cached proposal ID.
-  //     Validates params match the cache. On success clears the
-  //     cache (proposal IDs are single-use on Deriv). On any error
-  //     clears the cache and throws — caller falls back to cold path.
-  //
-  // Design notes:
-  //   • Proposal IDs are single-use on Deriv — the cache is consumed
-  //     by the first successful buy. Subsequent trades require a new
-  //     prewarm call, or they run via the cold path.
-  //   • The frontend should call /bots/manual/prewarm after each
-  //     config change (symbol / side / barrier / stake / ticks) and
-  //     after each trade resolves, so the next click has a warm
-  //     proposal ready.
-  //   • Cache TTL is 5s — stale proposals get rejected by Deriv
-  //     anyway, but the explicit TTL keeps the "fresh" check honest.
+  // [FAST-PATH-PREWARM] Proposal pre-warming
   // ══════════════════════════════════════════════════════════════
 
   async prewarmProposal(params) {
@@ -1974,6 +1943,9 @@ class DerivBroker extends EventEmitter {
     const askPrice = Number(proposal.ask_price);
     if (!Number.isFinite(askPrice) || askPrice <= 0) throw new Error('prewarmProposal: invalid ask_price');
 
+    // [RULE-SET-2] Extract payout for break-even probability calculations
+    const payout = Number(proposal.payout);
+
     this._prewarmedProposal = {
       id: proposal.id,
       askPrice,
@@ -1985,13 +1957,16 @@ class DerivBroker extends EventEmitter {
       stake: amount,
       duration: Number(duration) || 1,
       durationUnit: String(durationUnit || 't').toLowerCase(),
+      // [RULE-SET-2] Payout multiplier (e.g. 1.4 for OVER 2, 3.4 for OVER 6)
+      payout: Number.isFinite(payout) && payout > 1 ? payout : null,
     };
 
-    logger.debug(`[DerivBroker] prewarmProposal cached id=${proposal.id} ask=${askPrice} for ${derivSymbol} ${payload.contract_type} barrier=${payload.barrier || '-'}`);
+    logger.debug(`[DerivBroker] prewarmProposal cached id=${proposal.id} ask=${askPrice} payout=${payout} for ${derivSymbol} ${payload.contract_type} barrier=${payload.barrier || '-'}`);
     return {
       proposalId: this._prewarmedProposal.id,
       askPrice: this._prewarmedProposal.askPrice,
       spot: this._prewarmedProposal.spot,
+      payout: this._prewarmedProposal.payout,
     };
   }
 
@@ -2015,9 +1990,8 @@ class DerivBroker extends EventEmitter {
   async buyPrewarmedProposal(params) {
     const { symbol, contractType, barrier, stake, duration, durationUnit } = params || {};
     const cached = this.consumePrewarmedProposal();
-    if (!cached) return null;  // caller falls back to cold path
+    if (!cached) return null;
 
-    // Strict param match — cache is only valid for one exact config
     const want = {
       symbol: String(symbol || '').toUpperCase(),
       contractType: String(contractType || '').toUpperCase(),
@@ -2034,7 +2008,6 @@ class DerivBroker extends EventEmitter {
       cached.duration !== want.duration ||
       cached.durationUnit !== want.durationUnit
     ) {
-      // Cache is for different params — discard and fall back
       this._prewarmedProposal = null;
       return null;
     }
@@ -2127,6 +2100,7 @@ class DerivBroker extends EventEmitter {
         cached: !!this._prewarmedProposal,
         cacheAgeMs: this._prewarmedProposal ? (Date.now() - this._prewarmedProposal.at) : null,
         ttlMs: PREWARM_TTL_MS,
+        payoutCached: this._prewarmedProposal?.payout ?? null,
       },
       accountLoaded: !!(this._account && this._account.balance != null),
       acceptedMultipliers: ACCEPTED_MULTIPLIERS,
