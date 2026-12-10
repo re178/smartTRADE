@@ -1,13 +1,21 @@
 // public/js/manualTrade.js
-// Manual Over/Under — pick digit → pick side → Execute.
+// Manual Over/Under with Rule Set 1 auto mode.
 //
-// [SYMBOL-ENFORCE] Every trade:
-//   • Reads symbol FRESH from dropdown at click time
-//   • Sends it to the server
-//   • Compares server's echoed symbol to what was sent
-//   • If mismatch: HARD ERROR (toast + console.error) — trade NOT added
-//     to the session, session PnL is NOT updated
-//   • On success: toast shows the symbol prominently
+// [RULE-SET-1] Fires when:
+//   Trigger A — extreme-loss digit appears:
+//     OVER 0/1 → digit ∈ {0,1}     UNDER 8/9 → digit ∈ {8,9}
+//   Trigger B — far concentration (≥4 consecutive ticks in far region):
+//     OVER 0  → 4 ticks in {4,5,6,7,8,9}
+//     OVER 1  → 4 ticks in {5,6,7,8,9}
+//     UNDER 8 → 4 ticks in {0,1,2,3,4}
+//     UNDER 9 → 4 ticks in {0,1,2,3,4,5}
+//   Recovery is exempt from rule sets — pending recovery auto-fires on next tick.
+//
+// [PREWARM-KEEPALIVE] During auto mode, prewarm refreshes every 2s so every
+//   fire hits the broker fast path. On recovery trigger, immediate prewarm
+//   for the recovery config so recovery is also fast.
+//
+// [SYMBOL-ENFORCE] Reads symbol fresh from dropdown, hard-rejects on mismatch.
 
 'use strict';
 
@@ -24,10 +32,15 @@
     lastDigit: null, lastDigitAt: 0, lastArrow: 'flat', tickHistory: [],
     trades: [], sessionPnl: 0, consecutiveLosses: 0, recoveryPending: false,
     stopped: false, stopReason: null, firing: false,
-    autoMode: false, cursorPos: -1, autoTimer: null, autoDwellTimer: null,
+    autoMode: false, autoFireCount: 0, lastAutoFire: null,
+    // far concentration streak
+    farStreakCount: 0,
+    farStreakSide: null,
+    farStreakBarrier: null,
+    // ui/misc
     lastCursorLeft: null, hasHandler: false,
     availableSymbols: [], digitRefs: null, cursorPositions: null,
-    prewarmTimer: null, prewarmInFlight: false,
+    prewarmTimer: null, prewarmInFlight: false, prewarmKeepalive: null,
   };
 
   const SYMBOLS = [
@@ -36,9 +49,77 @@
     'EURUSD','GBPUSD','USDJPY',
   ];
   const TICK_PRESETS = [1, 2, 3, 5, 10];
-  const POLL_MS = 800, AUTO_STEP_MS = 180, AUTO_DWELL_MS = 250;
+  const POLL_MS = 800;
   const TICK_HISTORY_MAX = 20, TRAIL_MAX = 8;
   const PREWARM_DEBOUNCE_MS = 200;
+  const PREWARM_KEEPALIVE_MS = 2000;
+  const AUTO_FIRE_LOCK_MS = 2000;
+  const FAR_STREAK_THRESHOLD = 4;
+
+  // ══════════════════════════════════════════════════════════════
+  // [RULE-SET-1] Far region + streak helpers
+  // ══════════════════════════════════════════════════════════════
+  function isInFarRegion(side, barrier, digit) {
+    if (!Number.isFinite(digit)) return false;
+    if (side === 'OVER')  return digit >= barrier + 4 && digit <= 9;
+    if (side === 'UNDER') return digit >= 0 && digit <= barrier - 4;
+    return false;
+  }
+
+  const RULE_SETS = {
+    1: {
+      label: 'R1',
+      appliesTo: (side, barrier) =>
+        (side === 'OVER'  && (barrier === 0 || barrier === 1)) ||
+        (side === 'UNDER' && (barrier === 8 || barrier === 9)),
+
+      triggers: (side, barrier, digit, streak) => {
+        // Trigger A — extreme-loss digit
+        const triggerA =
+          (side === 'OVER'  && (digit === 0 || digit === 1)) ||
+          (side === 'UNDER' && (digit === 8 || digit === 9));
+        if (triggerA) return { fire: true, reason: 'extreme_loss_digit' };
+
+        // Trigger B — far concentration
+        if (isInFarRegion(side, barrier, digit) && streak >= FAR_STREAK_THRESHOLD) {
+          return { fire: true, reason: `far_concentration_${streak}` };
+        }
+
+        // Not firing
+        if (isInFarRegion(side, barrier, digit)) return { fire: false, reason: 'far_building' };
+        return { fire: false, reason: 'middle_zone' };
+      },
+    },
+    // Rule Sets 2, 3, 4 — add later by extending this object
+  };
+
+  function getApplicableRuleSet(side, barrier) {
+    for (const key of Object.keys(RULE_SETS)) {
+      const rs = RULE_SETS[key];
+      if (rs.appliesTo && rs.appliesTo(side, barrier)) return { id: key, set: rs };
+    }
+    return null;
+  }
+
+  // ══════════════════════════════════════════════════════════════
+  //  Far streak updater — called on each new tick
+  // ══════════════════════════════════════════════════════════════
+  function updateFarStreak(digit) {
+    const eff = effectiveConfig();
+
+    // Reset if config changed since last tick
+    if (S.farStreakSide !== eff.side || S.farStreakBarrier !== eff.barrier) {
+      S.farStreakCount = 0;
+      S.farStreakSide = eff.side;
+      S.farStreakBarrier = eff.barrier;
+    }
+
+    if (isInFarRegion(eff.side, eff.barrier, digit)) {
+      S.farStreakCount++;
+    } else {
+      S.farStreakCount = 0;
+    }
+  }
 
   let pollTimer = null, symbolPollTimer = null;
   function $(id) { return document.getElementById(id); }
@@ -54,13 +135,12 @@
   }
   function isInAvailable(sym) { return S.availableSymbols.some(s => symsMatch(s, sym)); }
 
-  // [SYMBOL-ENFORCE] Read fresh from dropdown
   function getDropdownSymbol() {
     const sel = $('mtSymbol');
-    const raw = sel && sel.value ? String(sel.value).trim() : '';
-    return raw || C.symbol;
+    return (sel && sel.value) ? String(sel.value).trim() : C.symbol;
   }
 
+  // ─── prewarm ───
   function schedulePrewarm(delay = PREWARM_DEBOUNCE_MS) {
     if (S.prewarmTimer) clearTimeout(S.prewarmTimer);
     S.prewarmTimer = setTimeout(firePrewarm, delay);
@@ -70,30 +150,40 @@
     if (S.prewarmInFlight) return;
     if (S.stopped) return;
     if (hasOpenTrade()) return;
-
     const eff = effectiveConfig();
     if (eff.side === 'OVER' && eff.barrier >= 9) return;
     if (eff.side === 'UNDER' && eff.barrier <= 0) return;
     if (!Number.isFinite(eff.stake) || eff.stake < 0.35) return;
-
     const tradeSymbol = getDropdownSymbol();
     if (!tradeSymbol) return;
-
     S.prewarmInFlight = true;
     try {
       const res = await fetch('/api/bots/manual/prewarm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          symbol: tradeSymbol, side: eff.side,
-          barrier: eff.barrier, stake: eff.stake, ticks: C.ticks,
+          symbol: tradeSymbol, side: eff.side, barrier: eff.barrier,
+          stake: eff.stake, ticks: C.ticks,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (data && data.success === false && data.available === false) return;
-      console.log('[manualTrade] PREWARM', tradeSymbol, eff.side, eff.barrier, '→', data?.success ? 'cached' : 'failed');
     } catch (_) {}
     finally { S.prewarmInFlight = false; }
+  }
+
+  function startPrewarmKeepalive() {
+    stopPrewarmKeepalive();
+    S.prewarmKeepalive = setInterval(() => {
+      if (!S.autoMode) return;
+      if (S.stopped) return;
+      if (S.firing) return;
+      if (hasOpenTrade()) return;
+      schedulePrewarm(0);
+    }, PREWARM_KEEPALIVE_MS);
+  }
+  function stopPrewarmKeepalive() {
+    if (S.prewarmKeepalive) { clearInterval(S.prewarmKeepalive); S.prewarmKeepalive = null; }
   }
 
   async function refreshAvailableSymbols() {
@@ -101,31 +191,28 @@
       const res = await fetch('/api/digit');
       if (!res.ok) return;
       const views = await res.json();
-      const seen = new Set();
-      const list = [];
+      const seen = new Set(); const list = [];
       for (const k of Object.keys(views || {})) {
         const v = views[k];
         if (!v || !(Number(v.sampleSize) > 0)) continue;
         const disp = toDisplaySymbol(k);
         const norm = normalizeSym(disp);
         if (seen.has(norm)) continue;
-        seen.add(norm);
-        list.push(disp);
+        seen.add(norm); list.push(disp);
       }
-      list.sort();
-      S.availableSymbols = list;
-      renderSymbolStatus();
+      list.sort(); S.availableSymbols = list; renderSymbolStatus();
     } catch (e) {}
   }
 
+  // ══════════════════════════════════════════════════════════════
+  //  Digit handler — updates streak, then evaluates auto fire
+  // ══════════════════════════════════════════════════════════════
   function handleDigitUpdate(data) {
     if (!data || !data.symbol) return;
     if (Number(data.sampleSize) > 0 && !isInAvailable(data.symbol)) {
       const disp = toDisplaySymbol(data.symbol);
       if (!isInAvailable(disp)) {
-        S.availableSymbols.push(disp);
-        S.availableSymbols.sort();
-        renderSymbolStatus();
+        S.availableSymbols.push(disp); S.availableSymbols.sort(); renderSymbolStatus();
       }
     }
     if (!symsMatch(data.symbol, C.symbol)) return;
@@ -149,16 +236,73 @@
     }
 
     if (!$('mtRoot')) return;
-    if (S.digitRefs) renderDigitsPatch();
-    else renderDigits();
+    if (S.digitRefs) renderDigitsPatch(); else renderDigits();
     if (newTick) {
+      // Update far streak BEFORE evaluating rules
+      updateFarStreak(S.lastDigit);
       flashDigit(S.lastDigit);
       moveCursorTo(S.lastDigit);
       renderLastTick();
       renderTickHistory();
+      // Evaluate rules AFTER streak update
+      if (S.autoMode) evaluateAutoFire();
+      renderStatus();  // refresh streak display
     }
   }
 
+  // ══════════════════════════════════════════════════════════════
+  //  Auto-fire evaluation
+  // ══════════════════════════════════════════════════════════════
+  function evaluateAutoFire() {
+    if (!S.autoMode) return;
+    if (S.stopped) return;
+    if (S.firing) return;
+    if (hasOpenTrade()) return;
+    if (S.lastDigit === null || !Number.isFinite(S.lastDigit)) return;
+
+    const eff = effectiveConfig();
+
+    // ── [RECOVERY PRIORITY] Fire recovery the moment it's pending ──
+    if (eff.isRecovery && C.recoveryEnabled) {
+      if (eff.side === 'OVER' && eff.barrier >= 9) return;
+      if (eff.side === 'UNDER' && eff.barrier <= 0) return;
+      console.log('[manualTrade] AUTO-FIRE RECOVERY', {
+        side: eff.side, barrier: eff.barrier, stake: eff.stake,
+        digit: S.lastDigit, symbol: getDropdownSymbol(),
+      });
+      doAutoFire('recovery_priority', eff);
+      return;
+    }
+
+    // ── Normal rule set application ──
+    const ruleEntry = getApplicableRuleSet(eff.side, eff.barrier);
+    if (!ruleEntry) return;
+
+    const result = ruleEntry.set.triggers(eff.side, eff.barrier, S.lastDigit, S.farStreakCount);
+    if (!result || !result.fire) return;
+
+    console.log(
+      `[manualTrade] AUTO-FIRE R${ruleEntry.id}`,
+      `reason=${result.reason}`, `digit=${S.lastDigit}`, `streak=${S.farStreakCount}`,
+      `side=${eff.side}`, `barrier=${eff.barrier}`,
+      `symbol=${getDropdownSymbol()}`, `#${S.autoFireCount + 1}`
+    );
+
+    doAutoFire(`R${ruleEntry.id}:${result.reason}`, eff);
+  }
+
+  function doAutoFire(reason, eff) {
+    S.autoFireCount++;
+    S.lastAutoFire = {
+      at: Date.now(), reason,
+      digit: S.lastDigit, streak: S.farStreakCount,
+      side: eff.side, barrier: eff.barrier,
+      symbol: getDropdownSymbol(),
+    };
+    executeClick('auto', reason);
+  }
+
+  // ─── stats ───
   function pctOver(view, b) {
     if (!view || !view.digitFreq || !view.sampleSize || b >= 9) return 0;
     let c = 0; for (let d = b + 1; d <= 9; d++) c += Number(view.digitFreq[d] || 0);
@@ -189,9 +333,7 @@
     return { side: S.selectedSide, barrier: S.selectedBarrier, stake: C.stake, isRecovery: false };
   }
 
-  // ── (shell, digit strip, render functions unchanged — reuse from current file) ──
-  // ── Only executeClick, resolveTrade, and toast changed ──
-
+  // ─── SHELL (same UI, adds streak display in status) ───
   function renderShell() {
     const root = $('mtRoot');
     if (!root) return;
@@ -202,7 +344,7 @@
             <h5 class="mb-0"><i class="fas fa-hand-pointer me-1 text-primary"></i>Manual Over / Under</h5>
             <div class="d-flex gap-2 align-items-center">
               <span id="mtLastTickBadge" class="badge bg-light text-dark" style="font-size:0.9rem; padding:6px 12px; border:1px solid #dee2e6;">Last: —</span>
-              <button class="btn btn-sm btn-outline-primary" id="mtAutoBtn"><i class="fas fa-magic"></i> Auto: OFF</button>
+              <button class="btn btn-sm btn-outline-primary" id="mtAutoBtn"><i class="fas fa-magic"></i> Auto: —</button>
               <button class="btn btn-sm btn-outline-secondary" id="mtResetBtn"><i class="fas fa-redo"></i> Reset</button>
             </div>
           </div>
@@ -257,6 +399,7 @@
             <span id="mtStatusTrades"><strong>Trades:</strong> 0</span>
             <span id="mtStatusLosses"><strong>Losses:</strong> 0</span>
             <span id="mtStatusRecovery"><strong>Recovery:</strong> armed</span>
+            <span id="mtStatusAuto" class="text-primary"></span>
             <span id="mtStatusPending" class="text-muted"></span>
             <span id="mtStopReason" class="fw-bold text-danger"></span>
           </div>
@@ -317,10 +460,8 @@
   }
 
   function buildDigitStrip() {
-    const el = $('mtDigitStrip');
-    if (!el) return;
-    el.innerHTML = '';
-    S.digitRefs = {};
+    const el = $('mtDigitStrip'); if (!el) return;
+    el.innerHTML = ''; S.digitRefs = {};
     for (let d = 0; d <= 9; d++) {
       const card = document.createElement('div');
       card.className = 'mt-digit-card';
@@ -342,7 +483,8 @@
       card.appendChild(num); card.appendChild(pctEl); card.appendChild(sidesEl);
       card.addEventListener('click', () => {
         S.selectedBarrier = d;
-        renderDigitsPatch(); renderSide(); renderExecute();
+        S.farStreakCount = 0; S.farStreakSide = null; S.farStreakBarrier = null;
+        renderDigitsPatch(); renderSide(); renderExecute(); renderStatus();
         schedulePrewarm();
       });
       el.appendChild(card);
@@ -352,14 +494,12 @@
 
   function computeCursorPositions() {
     if (!S.digitRefs) return;
-    const trackEl = $('mtCursorTrack');
-    if (!trackEl) return;
+    const trackEl = $('mtCursorTrack'); if (!trackEl) return;
     const tRect = trackEl.getBoundingClientRect();
     if (tRect.width === 0) return;
     const positions = {};
     for (let d = 0; d <= 9; d++) {
-      const card = S.digitRefs[d]?.card;
-      if (!card) continue;
+      const card = S.digitRefs[d]?.card; if (!card) continue;
       const cRect = card.getBoundingClientRect();
       positions[d] = cRect.left + cRect.width / 2 - tRect.left;
     }
@@ -370,8 +510,7 @@
     if (!S.digitRefs) return;
     const view = S.view;
     for (let d = 0; d <= 9; d++) {
-      const r = S.digitRefs[d];
-      if (!r) continue;
+      const r = S.digitRefs[d]; if (!r) continue;
       if (!view) {
         r.pctEl.textContent = '—';
         r.overEl.textContent = 'O —'; r.overEl.style.color = '#adb5bd';
@@ -383,12 +522,8 @@
       const dp = digitPct(view, d); const op = pctOver(view, d); const up = pctUnder(view, d);
       const overValid = d < 9; const underValid = d > 0;
       const isSelected = d === S.selectedBarrier;
-      const isCursor = S.autoMode && S.cursorPos === d;
-      const isTarget = isCursor && isSelected;
       let border, bg;
-      if (isTarget) { border = '3px solid #e17055'; bg = '#fff7ed'; }
-      else if (isCursor) { border = '3px dashed #e17055'; bg = '#fff7ed'; }
-      else if (isSelected) { border = '3px solid #1a73e8'; bg = '#e0f2fe'; }
+      if (isSelected) { border = '3px solid #1a73e8'; bg = '#e0f2fe'; }
       else { border = '1px solid #dee2e6'; bg = '#fff'; }
       r.card.style.border = border; r.card.style.background = bg;
       r.num.style.color = isSelected ? '#1a73e8' : '#212529';
@@ -408,15 +543,13 @@
   function moveCursorTo(digit) {
     const cursor = $('mtLiveCursor');
     if (!cursor || !S.cursorPositions) return;
-    const center = S.cursorPositions[digit];
-    if (center == null) return;
+    const center = S.cursorPositions[digit]; if (center == null) return;
     if (S.lastCursorLeft !== null && Math.abs(S.lastCursorLeft - center) > 6) addTrailDot(S.lastCursorLeft);
     cursor.style.opacity = '1';
     cursor.style.left = center + 'px';
     cursor.style.transform = 'translateX(-50%) scale(1.35)';
     setTimeout(() => { cursor.style.transform = 'translateX(-50%) scale(1)'; }, 110);
-    const digitSpan = $('mtLiveCursorDigit');
-    if (digitSpan) digitSpan.textContent = String(digit);
+    const digitSpan = $('mtLiveCursorDigit'); if (digitSpan) digitSpan.textContent = String(digit);
     if (digit % 2 === 0) {
       cursor.style.background = '#10b981'; cursor.style.boxShadow = '0 0 0 3px #fff, 0 0 14px rgba(16,185,129,0.55)';
     } else {
@@ -495,7 +628,7 @@
         const targetSym = btn.dataset.switchSymbol;
         C.symbol = targetSym;
         const sel = $('mtSymbol'); if (sel) sel.value = targetSym;
-        S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
+        resetStreakAndView();
         renderSymbolStatus(); renderDigits(); renderLastTick(); renderTickHistory();
         renderExecute(); renderStatus();
         schedulePrewarm();
@@ -505,6 +638,12 @@
           .catch(() => {});
       });
     });
+  }
+
+  function resetStreakAndView() {
+    S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
+    S.farStreakCount = 0; S.farStreakSide = null; S.farStreakBarrier = null;
+    S.autoFireCount = 0; S.lastAutoFire = null;
   }
 
   function renderSide() {
@@ -525,13 +664,14 @@
     el.querySelectorAll('button[data-side]').forEach(btn => {
       btn.addEventListener('click', () => {
         S.selectedSide = btn.dataset.side;
+        S.farStreakCount = 0; S.farStreakSide = null; S.farStreakBarrier = null;
         el.querySelectorAll('button[data-side]').forEach(b2 => {
           const on = b2.dataset.side === S.selectedSide;
           const isOver = b2.dataset.side === 'OVER';
           b2.classList.toggle(isOver ? 'btn-success' : 'btn-danger', on);
           b2.classList.toggle(isOver ? 'btn-outline-success' : 'btn-outline-danger', !on);
         });
-        renderExecute(); schedulePrewarm();
+        renderExecute(); renderStatus(); schedulePrewarm();
       });
     });
   }
@@ -547,7 +687,7 @@
       ? (S.view ? pctOver(S.view, eff.barrier) : 0)
       : (S.view ? pctUnder(S.view, eff.barrier) : 0);
     const btnCls = eff.isRecovery ? 'btn-warning' : (eff.side === 'OVER' ? 'btn-success' : 'btn-danger');
-    const displaySym = getDropdownSymbol();  // show current symbol on the button
+    const displaySym = getDropdownSymbol();
     const label = eff.isRecovery
       ? `🔄 EXECUTE RECOVERY · ${displaySym} · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)}`
       : `▶ EXECUTE · ${displaySym} · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)} · ${C.ticks}t`;
@@ -559,18 +699,17 @@
     const reason = stopped
       ? `<span class="text-danger fw-bold">⛔ ${S.stopReason}</span>`
       : busy ? '<span class="text-warning">⏳ trade pending…</span>' : '';
-
     el.innerHTML = `
       <div class="d-flex flex-wrap gap-2 align-items-center">
         <button class="btn ${btnCls} btn-lg px-4" id="mtExecuteBtn" ${disabled ? 'disabled' : ''}>${label}</button>
         <div class="small">${winInfo} ${reason}</div>
       </div>`;
-    $('mtExecuteBtn')?.addEventListener('click', executeClick);
+    $('mtExecuteBtn')?.addEventListener('click', () => executeClick('manual', null));
   }
 
   function renderStatus() {
     const pnlEl = $('mtStatusPnl'), tradesEl = $('mtStatusTrades'), lossesEl = $('mtStatusLosses');
-    const recEl = $('mtStatusRecovery'), pendingEl = $('mtStatusPending'), stopEl = $('mtStopReason');
+    const recEl = $('mtStatusRecovery'), autoEl = $('mtStatusAuto'), pendingEl = $('mtStatusPending'), stopEl = $('mtStopReason');
     if (pnlEl) {
       const cls = S.sessionPnl >= 0 ? 'text-success' : 'text-danger';
       pnlEl.innerHTML = `<strong>PnL:</strong> <span class="${cls}">${S.sessionPnl >= 0 ? '+' : ''}$${S.sessionPnl.toFixed(2)}</span>`;
@@ -579,33 +718,59 @@
     if (lossesEl) lossesEl.innerHTML = `<strong>Losses:</strong> ${S.consecutiveLosses}`;
     if (recEl) {
       if (!C.recoveryEnabled) recEl.innerHTML = '<strong>Recovery:</strong> <span class="text-muted">off</span>';
-      else if (S.recoveryPending) recEl.innerHTML = `<strong>Recovery:</strong> <span class="text-warning fw-bold">PENDING → next fires ${C.recoverySide} ${C.recoveryBarrier} @ $${C.recoveryStake}</span>`;
-      else recEl.innerHTML = `<strong>Recovery:</strong> armed · ${S.consecutiveLosses}/${C.recoveryThreshold} to switch`;
+      else if (S.recoveryPending) recEl.innerHTML = `<strong>Recovery:</strong> <span class="text-warning fw-bold">PENDING → ${C.recoverySide} ${C.recoveryBarrier} @ $${C.recoveryStake}</span>`;
+      else recEl.innerHTML = `<strong>Recovery:</strong> armed · ${S.consecutiveLosses}/${C.recoveryThreshold}`;
+    }
+    if (autoEl) {
+      if (!S.autoMode) { autoEl.innerHTML = ''; }
+      else {
+        const eff = effectiveConfig();
+        if (eff.isRecovery) {
+          autoEl.innerHTML = `<strong>Auto:</strong> <span class="text-warning fw-bold">RECOVERY pending</span>`;
+        } else {
+          const ruleEntry = getApplicableRuleSet(eff.side, eff.barrier);
+          if (!ruleEntry) {
+            autoEl.innerHTML = `<strong>Auto:</strong> <span class="text-muted">no rule set for ${eff.side} ${eff.barrier}</span>`;
+          } else {
+            const last = S.lastAutoFire;
+            let streakInfo = '';
+            if (isInFarRegion(eff.side, eff.barrier, S.lastDigit)) {
+              streakInfo = ` · far:${S.farStreakCount}/${FAR_STREAK_THRESHOLD}`;
+            }
+            autoEl.innerHTML = `<strong>Auto:</strong> R${ruleEntry.id} · ${S.autoFireCount}×${streakInfo}` +
+              (last ? ` · last:${last.reason}` : '');
+          }
+        }
+      }
     }
     const pendingCount = S.trades.filter(t => !t.resolved).length;
     if (pendingEl) pendingEl.innerHTML = pendingCount > 0 ? `<i class="fas fa-spinner fa-spin me-1"></i>${pendingCount} pending…` : '';
     if (stopEl) stopEl.innerHTML = S.stopped ? `⛔ ${S.stopReason} — Reset to trade again` : '';
   }
 
-  // ──────────────────────────────────────────────────────────
-  //  [SYMBOL-ENFORCE] Execute with HARD verification
-  // ──────────────────────────────────────────────────────────
-  async function executeClick() {
+  // ══════════════════════════════════════════════════════════════
+  //  Execute
+  // ══════════════════════════════════════════════════════════════
+  async function executeClick(source = 'manual', reason = null) {
     if (S.firing) return;
-    if (hasOpenTrade()) { window._liveToast?.('Wait for current trade to close', 'warn'); return; }
-    if (S.stopped) { window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn'); return; }
-
+    if (hasOpenTrade()) {
+      if (source === 'manual') window._liveToast?.('Wait for current trade to close', 'warn');
+      return;
+    }
+    if (S.stopped) {
+      if (source === 'manual') window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn');
+      return;
+    }
     const tradeSymbol = getDropdownSymbol();
-    if (!tradeSymbol) { window._liveToast?.('No symbol selected', 'warn'); return; }
-    if (tradeSymbol !== C.symbol) C.symbol = tradeSymbol;  // keep config in sync
-
+    if (!tradeSymbol) { if (source === 'manual') window._liveToast?.('No symbol selected', 'warn'); return; }
+    if (tradeSymbol !== C.symbol) C.symbol = tradeSymbol;
     const eff = effectiveConfig();
-    if (eff.side === 'OVER' && eff.barrier >= 9) { window._liveToast?.('OVER 9 impossible', 'warn'); return; }
-    if (eff.side === 'UNDER' && eff.barrier <= 0) { window._liveToast?.('UNDER 0 impossible', 'warn'); return; }
-    if (!Number.isFinite(eff.stake) || eff.stake < 0.35) { window._liveToast?.('Stake must be >= $0.35', 'warn'); return; }
+    if (eff.side === 'OVER' && eff.barrier >= 9) { if (source === 'manual') window._liveToast?.('OVER 9 impossible', 'warn'); return; }
+    if (eff.side === 'UNDER' && eff.barrier <= 0) { if (source === 'manual') window._liveToast?.('UNDER 0 impossible', 'warn'); return; }
+    if (!Number.isFinite(eff.stake) || eff.stake < 0.35) { if (source === 'manual') window._liveToast?.('Stake must be >= $0.35', 'warn'); return; }
 
     console.log('[manualTrade] FIRE', {
-      requestedSymbol: tradeSymbol,
+      source, reason, symbol: tradeSymbol,
       side: eff.side, barrier: eff.barrier, stake: eff.stake, ticks: C.ticks,
     });
 
@@ -613,7 +778,9 @@
     const btn = $('mtExecuteBtn');
     if (btn) {
       btn.disabled = true;
-      btn.innerHTML = '<i class="fas fa-bolt fa-beat"></i> SENDING...';
+      btn.innerHTML = source === 'auto'
+        ? `<i class="fas fa-bolt fa-beat"></i> AUTO FIRING...`
+        : `<i class="fas fa-bolt fa-beat"></i> SENDING...`;
       btn.classList.remove('btn-success', 'btn-danger', 'btn-warning');
       btn.classList.add('btn-secondary');
     }
@@ -623,67 +790,55 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          symbol: tradeSymbol,
-          side: eff.side, barrier: eff.barrier,
+          symbol: tradeSymbol, side: eff.side, barrier: eff.barrier,
           stake: eff.stake, ticks: C.ticks,
         }),
       });
       const data = await res.json().catch(() => ({}));
-
       if (!data.success) {
         console.error('[manualTrade] TRADE FAILED', data);
-        window._liveToast?.(`Fire failed: ${data.error || 'unknown'}`, 'error');
+        if (source === 'manual') window._liveToast?.(`Fire failed: ${data.error || 'unknown'}`, 'error');
         return;
       }
-
-      // ═══ [SYMBOL-ENFORCE] HARD VERIFY ═══
       if (data.symbol && !symsMatch(data.symbol, tradeSymbol)) {
-        console.error('[manualTrade] SYMBOL MISMATCH — trade rejected', {
-          requested: tradeSymbol,
-          returned: data.symbol,
-          traceId: data.traceId,
-          data,
-        });
-        window._liveToast?.(
-          `⚠ SYMBOL MISMATCH — sent ${tradeSymbol}, server used ${data.symbol}. Trade NOT tracked. Check server logs trace=${data.traceId || '?'}`,
-          'error'
-        );
-        return;  // do NOT add to trades — this trade would be on wrong symbol
+        console.error('[manualTrade] SYMBOL MISMATCH', { requested: tradeSymbol, returned: data.symbol, traceId: data.traceId });
+        window._liveToast?.(`⚠ SYMBOL MISMATCH — sent ${tradeSymbol} got ${data.symbol}. Trace=${data.traceId}`, 'error');
+        return;
       }
-
       console.log('[manualTrade] CONFIRMED', {
-        traceId: data.traceId,
-        requestedSymbol: tradeSymbol,
-        echoedSymbol: data.symbol,
-        contractId: data.contractId,
-        fastPath: data.fastPath,
-        usedPath: data.usedPath,
+        source, reason, traceId: data.traceId,
+        requestedSymbol: tradeSymbol, echoedSymbol: data.symbol,
+        contractId: data.contractId, fastPath: data.fastPath,
       });
-
       S.trades.push({
         contractId: String(data.contractId),
-        symbol: tradeSymbol,
-        traceId: data.traceId,
+        symbol: tradeSymbol, traceId: data.traceId,
         side: eff.side, barrier: eff.barrier, stake: eff.stake,
-        isRecovery: eff.isRecovery,
+        isRecovery: eff.isRecovery, source, reason,
         firedAt: Date.now(), seenOpenAt: null, resolved: false, pnl: null, result: null,
       });
-
+      const prefix = source === 'auto'
+        ? `AUTO ${reason ? reason.split(':')[0] : ''} · `
+        : (eff.isRecovery ? '🔄 RECOVERY · ' : '');
       window._liveToast?.(
-        `${eff.isRecovery ? '🔄 RECOVERY · ' : ''}${tradeSymbol} · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)}${data.fastPath ? ' ⚡' : ''}`,
+        `${prefix}${tradeSymbol} · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)}${data.fastPath ? ' ⚡' : ''}`,
         eff.isRecovery ? 'warning' : 'success'
       );
     } catch (err) {
       console.error('[manualTrade] NETWORK ERROR', err);
       window._liveToast?.('Fire failed: ' + err.message, 'error');
     } finally {
-      S.firing = false;
-      renderExecute();
-      renderStatus();
+      S.firing = false; renderExecute(); renderStatus();
     }
   }
 
-  function hasOpenTrade() { return S.trades.some(t => !t.resolved && t.seenOpenAt); }
+  function hasOpenTrade() {
+    return S.trades.some(t => {
+      if (t.resolved) return false;
+      if (t.seenOpenAt) return true;
+      return (Date.now() - t.firedAt) < AUTO_FIRE_LOCK_MS;
+    });
+  }
 
   function startPolling() {
     if (pollTimer) clearInterval(pollTimer);
@@ -718,71 +873,87 @@
       S.consecutiveLosses++;
       if (C.recoveryEnabled && S.consecutiveLosses >= C.recoveryThreshold) {
         S.recoveryPending = true; S.consecutiveLosses = 0;
+        // PREWARM recovery config immediately so next auto fire is fast
+        schedulePrewarm(0);
       }
     }
-    if (C.tp > 0 && S.sessionPnl >= C.tp) { S.stopped = true; S.stopReason = `TP hit +$${S.sessionPnl.toFixed(2)}`; stopAutoMode(); }
-    else if (C.sl > 0 && S.sessionPnl <= -C.sl) { S.stopped = true; S.stopReason = `SL hit $${S.sessionPnl.toFixed(2)}`; stopAutoMode(); }
+    if (C.tp > 0 && S.sessionPnl >= C.tp) { S.stopped = true; S.stopReason = `TP hit +$${S.sessionPnl.toFixed(2)}`; if (S.autoMode) { stopAutoModeKeepalive(); S.autoMode = false; } }
+    else if (C.sl > 0 && S.sessionPnl <= -C.sl) { S.stopped = true; S.stopReason = `SL hit $${S.sessionPnl.toFixed(2)}`; if (S.autoMode) { stopAutoModeKeepalive(); S.autoMode = false; } }
     window._liveToast?.(
       `${t.symbol || '?'} · ${t.result} ${t.side} ${t.barrier} · ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`,
       t.result === 'WIN' ? 'success' : 'error'
     );
-    schedulePrewarm(50);
+    // Prewarm for next likely fire
+    schedulePrewarm(0);
+    renderStatus();
+  }
+
+  function stopAutoModeKeepalive() {
+    stopPrewarmKeepalive();
+    const btn = $('mtAutoBtn');
+    if (btn) {
+      btn.classList.remove('btn-primary'); btn.classList.add('btn-outline-primary');
+      btn.innerHTML = `<i class="fas fa-magic"></i> Auto: —`;
+    }
   }
 
   function toggleAutoMode() {
     const btn = $('mtAutoBtn'); if (!btn) return;
-    if (S.autoMode) { stopAutoMode(); return; }
-    if (!S.view) { window._liveToast?.('No digit data for ' + C.symbol, 'warn'); return; }
-    if (hasOpenTrade()) { window._liveToast?.('Wait for current trade to close', 'warn'); return; }
-    if (S.stopped) { window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn'); return; }
-    S.autoMode = true; S.cursorPos = 0;
-    btn.classList.remove('btn-outline-primary'); btn.classList.add('btn-primary');
-    btn.innerHTML = '<i class="fas fa-stop"></i> Auto: ON';
-    renderDigitsPatch(); startAutoSweep();
-  }
 
-  function startAutoSweep() {
-    stopAutoSweepTimers();
-    S.autoTimer = setInterval(() => {
-      if (!S.autoMode) return;
-      if (hasOpenTrade()) return;
-      if (S.stopped) { stopAutoMode(); return; }
-      S.cursorPos = (S.cursorPos + 1) % 10;
-      renderDigitsPatch();
-      if (S.cursorPos === S.selectedBarrier) {
-        if (S.autoDwellTimer) clearTimeout(S.autoDwellTimer);
-        S.autoDwellTimer = setTimeout(() => {
-          if (!S.autoMode) return;
-          if (hasOpenTrade()) return;
-          if (S.stopped) { stopAutoMode(); return; }
-          executeClick();
-        }, AUTO_DWELL_MS);
-      }
-    }, AUTO_STEP_MS);
-  }
-
-  function stopAutoSweepTimers() {
-    if (S.autoTimer) { clearInterval(S.autoTimer); S.autoTimer = null; }
-    if (S.autoDwellTimer) { clearTimeout(S.autoDwellTimer); S.autoDwellTimer = null; }
-  }
-
-  function stopAutoMode() {
-    S.autoMode = false; S.cursorPos = -1;
-    stopAutoSweepTimers();
-    const btn = $('mtAutoBtn');
-    if (btn) {
+    if (S.autoMode) {
+      S.autoMode = false;
+      stopPrewarmKeepalive();
       btn.classList.remove('btn-primary'); btn.classList.add('btn-outline-primary');
-      btn.innerHTML = '<i class="fas fa-magic"></i> Auto: OFF';
+      btn.innerHTML = `<i class="fas fa-magic"></i> Auto: ${labelForCurrentAuto()}`;
+      renderStatus();
+      return;
     }
-    renderDigitsPatch();
+
+    const eff = effectiveConfig();
+    const ruleEntry = getApplicableRuleSet(eff.side, eff.barrier);
+
+    if (!ruleEntry && !eff.isRecovery) {
+      window._liveToast?.(
+        `No rule set applies to ${eff.side} ${eff.barrier}. Rule Set 1 handles OVER 0/1 and UNDER 8/9.`,
+        'warn'
+      );
+      return;
+    }
+    if (!S.view) { window._liveToast?.('No digit data for ' + C.symbol, 'warn'); return; }
+    if (S.stopped) { window._liveToast?.(`Session stopped: ${S.stopReason}`, 'warn'); return; }
+
+    S.autoMode = true;
+    S.autoFireCount = 0;
+    S.lastAutoFire = null;
+    btn.classList.remove('btn-outline-primary'); btn.classList.add('btn-primary');
+    btn.innerHTML = `<i class="fas fa-stop"></i> Auto: ${ruleEntry ? 'R' + ruleEntry.id : 'RECOVERY'}`;
+    renderStatus();
+
+    // Warm cache + start keepalive
+    schedulePrewarm(0);
+    startPrewarmKeepalive();
+
+    window._liveToast?.(
+      `AUTO ON · ${ruleEntry ? `Rule Set ${ruleEntry.id}` : 'Recovery priority'} · ${eff.side} ${eff.barrier}`,
+      'success'
+    );
+  }
+
+  function labelForCurrentAuto() {
+    const eff = effectiveConfig();
+    if (eff.isRecovery) return 'RECOVERY';
+    const ruleEntry = getApplicableRuleSet(eff.side, eff.barrier);
+    return ruleEntry ? `R${ruleEntry.id}` : '—';
   }
 
   function wireEvents() {
     $('mtSymbol').addEventListener('change', e => {
       C.symbol = e.target.value;
-      S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
+      resetStreakAndView();
       renderSymbolStatus(); renderDigits(); renderLastTick(); renderTickHistory();
       renderExecute(); renderStatus();
+      const btn = $('mtAutoBtn');
+      if (btn) btn.innerHTML = `<i class="fas fa-${S.autoMode ? 'stop' : 'magic'}"></i> Auto: ${S.autoMode ? labelForCurrentAuto() : '—'}`;
       schedulePrewarm();
       fetch(`/api/digit/${C.symbol}`)
         .then(r => r.ok ? r.json() : null)
@@ -812,6 +983,8 @@
       if (!confirm('Reset session? PnL, losses, and recovery state will clear.')) return;
       S.trades = []; S.sessionPnl = 0; S.consecutiveLosses = 0;
       S.recoveryPending = false; S.stopped = false; S.stopReason = null; S.firing = false;
+      S.autoFireCount = 0; S.lastAutoFire = null;
+      S.farStreakCount = 0; S.farStreakSide = null; S.farStreakBarrier = null;
       renderStatus(); renderExecute(); schedulePrewarm();
     });
     $('mtAutoBtn').addEventListener('click', toggleAutoMode);
@@ -825,8 +998,7 @@
     if (!root) {
       root = document.createElement('div');
       root.id = 'mtRoot';
-      target.innerHTML = '';
-      target.appendChild(root);
+      target.innerHTML = ''; target.appendChild(root);
     }
     renderShell();
     refreshAvailableSymbols();
@@ -856,5 +1028,10 @@
     }
   });
 
-  window.manualTrade = { mount, state: S, config: C, refreshAvailableSymbols, get hasHandler() { return S.hasHandler; } };
+  window.manualTrade = {
+    mount, state: S, config: C,
+    ruleSets: RULE_SETS, isInFarRegion,
+    refreshAvailableSymbols,
+    get hasHandler() { return S.hasHandler; },
+  };
 })();
