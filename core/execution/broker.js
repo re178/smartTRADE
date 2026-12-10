@@ -54,6 +54,7 @@ EventEmitter.defaultMaxListeners = 20;
 const WATCHLIST = [
   'frxEURUSD', 'frxGBPUSD', 'frxUSDJPY', 'frxAUDUSD',
   'R_100', 'R_75', 'R_50', 'R_25', 'R_10',
+  '1HZ10V', '1HZ25V', '1HZ50V', '1HZ75V', '1HZ100V', '1HZ150V', '1HZ250V',
 ];
 
 const STATE = {
