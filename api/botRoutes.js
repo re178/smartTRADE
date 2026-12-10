@@ -1,12 +1,29 @@
 // api/botRoutes.js
 // Bot lifecycle + run history + FULL ANALYTICS + digit analysis endpoints.
 //
-// [SYMBOL-ENFORCE] Every /bots/manual/trade response now echoes the
-//   requested symbol, contractType, barrier, stake, ticks, and a
-//   per-request traceId. Server-side logs use the same traceId so the
-//   full lifecycle (request → prewarm → buy → Deriv contract) can be
-//   reconstructed from logs alone. The frontend compares response.symbol
-//   to what it sent and rejects on mismatch.
+// [FEATURE-MANUAL-TRADE] POST /bots/manual/trade — single-shot manual
+//   over/under fire. Stateless from the server's perspective.
+//
+// [FAST-PATH-PREWARM] Proposal pre-warming:
+//   POST /bots/manual/prewarm   — cache a ready-to-buy proposal via broker
+//   POST /bots/manual/unprewarm — clear the cache
+//   Trade endpoint uses broker.buyPrewarmedProposal() when the cache is
+//   warm → saves ~150–300ms per trade (skips the proposal round-trip).
+//   Falls back cleanly to the cold path (contractService.placeContract)
+//   when prewarm is missing, stale, params-don't-match, or broker.js
+//   hasn't been upgraded yet. Zero regression — the trade endpoint works
+//   the same with or without prewarm.
+//
+// [RULE-SET-2] Payout propagation + decision logging:
+//   • /bots/manual/prewarm response now includes `payout` from broker
+//     (multiplier e.g. 1.4 for OVER 2, 3.4 for OVER 6). Enables break-even
+//     probability calculations in Rule Set 2 strategies A/B/C/D.
+//   • NEW: /bots/manual/log-decision (POST) — records every strategy
+//     evaluation for post-hoc validation. Ring buffer of 10,000 entries,
+//     survives until restart or DELETE.
+//   • NEW: /bots/manual/decision-log (GET) — retrieve recent entries
+//   • NEW: /bots/manual/decision-log (DELETE) — clear the buffer
+//   All additive — existing routes untouched.
 
 'use strict';
 
@@ -18,6 +35,12 @@ const BotRun = require('../models/BotRun');
 const digitAnalyzer = require('../core/intelligence/digit/analyzer');
 const contractService = require('../core/execution/contractService');
 const logger = require('../infrastructure/logger') || console;
+
+// [RULE-SET-2] In-memory decision log for post-hoc validation.
+// Populated by /bots/manual/log-decision, retrieved by /bots/manual/decision-log.
+// Survives until server restart or DELETE — no persistence needed for research use.
+const DECISION_LOG = [];
+const DECISION_LOG_MAX = 10000;
 
 function getBrokerSafe() {
   try {
@@ -256,18 +279,20 @@ router.post('/bots/manual/prewarm', async (req, res) => {
       symbol, contractType, barrier, stake, duration: ticks, durationUnit: 't',
     });
 
-    logger.info(`[PREWARM-${traceId}] OK proposalId=${result.proposalId} askPrice=${result.askPrice} symbol=${symbol}`);
+    logger.info(`[PREWARM-${traceId}] OK proposalId=${result.proposalId} askPrice=${result.askPrice} payout=${result.payout} symbol=${symbol}`);
 
     return res.json({
       success: true,
       available: true,
       traceId,
-      symbol,        // echo
+      symbol,
       contractType,
       barrier,
       proposalId: result.proposalId,
       askPrice: result.askPrice,
       spot: result.spot,
+      // [RULE-SET-2] Payout multiplier for break-even calculations
+      payout: result.payout != null ? Number(result.payout) : null,
     });
   } catch (err) {
     logger.warn(`[PREWARM-${traceId}] FAILED: ${err.message}`);
@@ -287,7 +312,7 @@ router.post('/bots/manual/unprewarm', async (req, res) => {
 });
 
 // ============================================================
-// 7. [SYMBOL-ENFORCE] Manual trade with full trace + echo
+// 7. MANUAL TRADE
 // ============================================================
 router.post('/bots/manual/trade', async (req, res) => {
   const traceId = makeTraceId();
@@ -299,10 +324,8 @@ router.post('/bots/manual/trade', async (req, res) => {
     const stakeNum = Number(body.stake);
     const ticksNum = Math.max(1, Math.min(3600, Math.floor(Number(body.ticks) || 1)));
 
-    // Log the exact request with trace ID
     logger.info(`[TRADE-${traceId}] REQUEST symbol=${symbol} side=${sideRaw} barrier=${barrierNum} stake=${stakeNum} ticks=${ticksNum}`);
 
-    // ── Validate ──
     if (!symbol) return res.status(400).json({ success: false, error: 'Missing symbol', traceId });
     if (sideRaw !== 'OVER' && sideRaw !== 'UNDER') return res.status(400).json({ success: false, error: 'side must be OVER or UNDER', traceId });
     if (!Number.isInteger(barrierNum) || barrierNum < 0 || barrierNum > 9) return res.status(400).json({ success: false, error: 'barrier must be integer 0-9', traceId });
@@ -318,7 +341,6 @@ router.post('/bots/manual/trade', async (req, res) => {
     let fastPath = false;
     let usedPath = 'cold';
 
-    // ── FAST PATH ──
     if (canPrewarm) {
       try {
         logger.info(`[TRADE-${traceId}] TRY-FAST symbol=${symbol} contractType=${contractType} barrier=${barrierNum} stake=${stakeNum} ticks=${ticksNum}`);
@@ -340,7 +362,6 @@ router.post('/bots/manual/trade', async (req, res) => {
       }
     }
 
-    // ── COLD PATH ──
     if (!result) {
       logger.info(`[TRADE-${traceId}] COLD-FIRE symbol=${symbol} contractType=${contractType} barrier=${barrierNum} stake=${stakeNum} ticks=${ticksNum}`);
       result = await contractService.placeContract({
@@ -358,11 +379,10 @@ router.post('/bots/manual/trade', async (req, res) => {
       logger.info(`[TRADE-${traceId}] COLD-OK contractId=${result.contractId}`);
     }
 
-    // ── Response with FULL echo — no ambiguity ──
     const response = {
       success: true,
       traceId,
-      symbol,           // ← echo the exact symbol the trade was sent with
+      symbol,
       contractType,
       side: sideRaw,
       barrier: barrierNum,
@@ -379,6 +399,49 @@ router.post('/bots/manual/trade', async (req, res) => {
   } catch (err) {
     logger.error(`[TRADE-${traceId}] FAILED: ${err.message}`);
     return res.status(400).json({ success: false, error: err.message, traceId });
+  }
+});
+
+// ============================================================
+// 8. [RULE-SET-2] Decision logging for post-hoc validation
+// ============================================================
+// Every strategy evaluation (A/B/C/D) writes a log entry describing
+// what was tested, what the result was, and whether a trade fired.
+// Enables you to analyze "was there really an edge?" after the fact.
+router.post('/bots/manual/log-decision', (req, res) => {
+  try {
+    const entry = req.body || {};
+    entry.serverAt = Date.now();
+    DECISION_LOG.push(entry);
+    if (DECISION_LOG.length > DECISION_LOG_MAX) DECISION_LOG.shift();
+    return res.json({ success: true });
+  } catch (err) {
+    logger.warn('[DecisionLog] write failed:', err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.get('/bots/manual/decision-log', (req, res) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit, 10) || DECISION_LOG.length, DECISION_LOG_MAX);
+    const recent = DECISION_LOG.slice(-limit);
+    return res.json({
+      count: DECISION_LOG.length,
+      returned: recent.length,
+      entries: recent,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.delete('/bots/manual/decision-log', (req, res) => {
+  try {
+    const cleared = DECISION_LOG.length;
+    DECISION_LOG.length = 0;
+    return res.json({ success: true, cleared });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 
