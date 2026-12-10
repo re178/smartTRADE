@@ -1276,7 +1276,9 @@ class DerivBroker extends EventEmitter {
       currentProfit: poc.profit != null ? Number(poc.profit) : 0,
       buyPrice: poc.buy_price != null ? Number(poc.buy_price) : null,
       sellPrice: poc.sell_price != null ? Number(poc.sell_price) : null,
-      exitTick: poc.exit_tick != null ? Number(poc.exit_tick) : null,
+      exitTick: poc.exit_tick != null ? Number(poc.exit_tick)
+        : poc.exit_spot != null ? Number(poc.exit_spot)
+        : null,
       isSold: !!poc.is_sold, isExpired: !!poc.is_expired,
       isValidToSell: !!poc.is_valid_to_sell,
       sellTime: poc.sell_time ? new Date(poc.sell_time * 1000) : null,
