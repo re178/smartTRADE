@@ -1262,10 +1262,60 @@ exitTick: (() => {
     const isFinal = state.isSold || state.isExpired || finalStatuses.includes(String(state.status || '').toLowerCase());
     await this._persistContractState(contractId, isFinal || forcePersist);
     if (isFinal) {
-      this._contractSubscriptions.delete(contractId);
-      this._contractUpdateCounts.delete(contractId);
-      this.metrics.contractSubscriptions = this._contractSubscriptions.size;
+  this._contractSubscriptions.delete(contractId);
+  this._contractUpdateCounts.delete(contractId);
+  this.metrics.contractSubscriptions = this._contractSubscriptions.size;
+  setTimeout(async () => {
+    try {
+      const numericId = Number(contractId);
+      if (!Number.isInteger(numericId) || numericId <= 0) return;
+      const fresh = await this._sendAuthRequest(
+        { proposal_open_contract: 1, contract_id: numericId },
+        8000
+      );
+      const f = fresh && fresh.proposal_open_contract;
+      if (!f) return;
+
+      // Try each field in order of trustworthiness
+      const settlementTick =
+        (f.sell_spot != null && Number.isFinite(Number(f.sell_spot))) ? Number(f.sell_spot) :
+        (f.exit_tick_value != null && Number.isFinite(Number(f.exit_tick_value))) ? Number(f.exit_tick_value) :
+        (f.exit_spot != null && Number.isFinite(Number(f.exit_spot))) ? Number(f.exit_spot) :
+        null;
+
+      logger.info(`[SETTLE-AUTHORITATIVE] ${contractId} status=${f.status}`, {
+        settlementTick,
+        source: f.sell_spot != null ? 'sell_spot'
+               : f.exit_tick_value != null ? 'exit_tick_value'
+               : f.exit_spot != null ? 'exit_spot'
+               : 'none',
+        entry_spot: f.entry_spot,
+        entry_tick: f.entry_tick,
+        exit_tick: f.exit_tick,
+        exit_tick_value: f.exit_tick_value,
+        sell_spot: f.sell_spot,
+        exit_spot: f.exit_spot,
+        current_spot: f.current_spot,
+        profit: f.profit,
+        ALL_KEYS: Object.keys(f).join(','),
+      });
+
+      if (settlementTick != null) {
+        const existing = this._contractStates.get(contractId);
+        if (existing) {
+          existing.exitTick = settlementTick;
+          existing.settlementSource = f.sell_spot != null ? 'sell_spot'
+                                    : f.exit_tick_value != null ? 'exit_tick_value'
+                                    : 'exit_spot';
+          // Emit a correction event so frontend can update the display
+          try { this.emit('contractUpdate', existing); } catch (_) {}
+        }
+      }
+    } catch (err) {
+      logger.debug(`[SETTLE-AUTHORITATIVE] ${contractId} fetch failed: ${err.message}`);
     }
+  }, 500);
+}
   }
 
   async _persistContractState(contractId, force) {
