@@ -1276,9 +1276,21 @@ class DerivBroker extends EventEmitter {
       currentProfit: poc.profit != null ? Number(poc.profit) : 0,
       buyPrice: poc.buy_price != null ? Number(poc.buy_price) : null,
       sellPrice: poc.sell_price != null ? Number(poc.sell_price) : null,
-      exitTick: poc.exit_tick != null ? Number(poc.exit_tick)
-        : poc.exit_spot != null ? Number(poc.exit_spot)
-        : null,
+exitTick: (() => {
+  const _isSettled = poc.is_sold || poc.is_expired ||
+    ['sold','won','lost','cancelled','expired'].includes(String(poc.status || '').toLowerCase());
+  if (_isSettled) {
+    if (poc.current_spot != null) return Number(poc.current_spot);
+    if (poc.exit_spot != null) return Number(poc.exit_spot);
+    if (poc.exit_tick != null && Number(poc.exit_tick) !== Number(poc.entry_spot)) {
+      return Number(poc.exit_tick);
+    }
+    return null;
+  }
+  if (poc.exit_tick != null) return Number(poc.exit_tick);
+  if (poc.exit_spot != null) return Number(poc.exit_spot);
+  return null;
+})(),
       isSold: !!poc.is_sold, isExpired: !!poc.is_expired,
       isValidToSell: !!poc.is_valid_to_sell,
       sellTime: poc.sell_time ? new Date(poc.sell_time * 1000) : null,
