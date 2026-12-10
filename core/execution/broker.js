@@ -1218,105 +1218,112 @@ class DerivBroker extends EventEmitter {
     this.metrics.contractSubscriptions = this._contractSubscriptions.size;
     await this._handleContractUpdate(poc, true);
   }
+async _handleContractUpdate(poc, forcePersist = false) {
+  const contractId = String(poc.contract_id ?? '');
+  if (!contractId) return;
 
-  async _handleContractUpdate(poc, forcePersist = false) {
-    const contractId = String(poc.contract_id ?? '');
-    if (!contractId) return;
-    const limitStopLoss = poc.limit_order?.stop_loss != null ? Number(poc.limit_order.stop_loss) : null;
-    const limitTakeProfit = poc.limit_order?.take_profit != null ? Number(poc.limit_order.take_profit) : null;
-    const state = {
-      contractId, symbol: poc.underlying, contractType: poc.contract_type,
-      status: poc.status,
-      currentSpot: poc.current_spot != null ? Number(poc.current_spot) : null,
-      entrySpot: poc.entry_spot != null ? Number(poc.entry_spot) : null,
-      currentProfit: poc.profit != null ? Number(poc.profit) : 0,
-      buyPrice: poc.buy_price != null ? Number(poc.buy_price) : null,
-      sellPrice: poc.sell_price != null ? Number(poc.sell_price) : null,
-exitTick: (() => {
-  const _isSettled = poc.is_sold || poc.is_expired ||
-    ['sold','won','lost','cancelled','expired'].includes(String(poc.status || '').toLowerCase());
-  if (_isSettled) {
-    if (poc.current_spot != null) return Number(poc.current_spot);
-    if (poc.exit_spot != null) return Number(poc.exit_spot);
-    if (poc.exit_tick != null && Number(poc.exit_tick) !== Number(poc.entry_spot)) {
-      return Number(poc.exit_tick);
+  const existing = this._contractStates.get(contractId);
+  const wasAlreadySettled = !!(existing && existing._settledAt);
+
+  const limitStopLoss = poc.limit_order?.stop_loss != null ? Number(poc.limit_order.stop_loss) : null;
+  const limitTakeProfit = poc.limit_order?.take_profit != null ? Number(poc.limit_order.take_profit) : null;
+
+  const finalStatuses = ['sold', 'won', 'lost', 'cancelled', 'expired'];
+  const isFinal = poc.is_sold || poc.is_expired || finalStatuses.includes(String(poc.status || '').toLowerCase());
+
+  // [SETTLE-LOCK] Capture the exit tick EXACTLY ONCE on the first settled
+  // update, then never overwrite. Previously exitTick was reassigned on
+  // every subsequent message — Deriv sends additional updates after
+  // settlement with newer current_spot values, so we kept capturing a
+  // LATE tick (one or more ticks after the real settlement tick), and the
+  // exit digit displayed didn't match the win/loss Deriv actually used.
+  let exitTick = existing ? existing.exitTick : null;
+  let exitSource = existing ? existing.exitSource : null;
+  let settledAt = existing ? existing._settledAt : null;
+
+  if (isFinal && !wasAlreadySettled) {
+    const candidateExitTick = poc.exit_tick != null ? Number(poc.exit_tick) : null;
+    const candidateExitSpot = poc.exit_spot != null ? Number(poc.exit_spot) : null;
+    const candidateCurrentSpot = poc.current_spot != null ? Number(poc.current_spot) : null;
+    const candidateSellSpot = poc.sell_spot != null ? Number(poc.sell_spot) : null;
+    const entrySpot = poc.entry_spot != null ? Number(poc.entry_spot) : null;
+
+    // Preference order: sell_spot > exit_spot > exit_tick > current_spot.
+    // We only trust exit_spot / exit_tick if they differ from entry (Deriv
+    // echoes entry into exit_tick for some digit contracts — a known quirk).
+    if (candidateSellSpot != null && candidateSellSpot !== entrySpot) {
+      exitTick = candidateSellSpot;
+      exitSource = 'sell_spot';
+    } else if (candidateExitSpot != null && candidateExitSpot !== entrySpot) {
+      exitTick = candidateExitSpot;
+      exitSource = 'exit_spot';
+    } else if (candidateExitTick != null && candidateExitTick !== entrySpot) {
+      exitTick = candidateExitTick;
+      exitSource = 'exit_tick';
+    } else {
+      exitTick = candidateCurrentSpot;
+      exitSource = 'current_spot';
     }
-    return null;
-  }
-  if (poc.exit_tick != null) return Number(poc.exit_tick);
-  if (poc.exit_spot != null) return Number(poc.exit_spot);
-  return null;
-})(),
-      isSold: !!poc.is_sold, isExpired: !!poc.is_expired,
-      isValidToSell: !!poc.is_valid_to_sell,
-      sellTime: poc.sell_time ? new Date(poc.sell_time * 1000) : null,
-      entryTime: poc.entry_tick_time ? new Date(poc.entry_tick_time * 1000) : null,
-      limitStopLoss, limitTakeProfit, raw: poc, receivedAt: Date.now(),
-    };
-    this._contractStates.set(contractId, state);
-    this.metrics.contractUpdates++;
-    const count = (this._contractUpdateCounts.get(contractId) || 0) + 1;
-    this._contractUpdateCounts.set(contractId, count);
-    try { this.emit('contractUpdate', state); } catch (_) {}
-    const finalStatuses = ['sold', 'won', 'lost', 'cancelled', 'expired'];
-    const isFinal = state.isSold || state.isExpired || finalStatuses.includes(String(state.status || '').toLowerCase());
-    await this._persistContractState(contractId, isFinal || forcePersist);
-    if (isFinal) {
-  this._contractSubscriptions.delete(contractId);
-  this._contractUpdateCounts.delete(contractId);
-  this.metrics.contractSubscriptions = this._contractSubscriptions.size;
-  setTimeout(async () => {
+
+    settledAt = Date.now();
+
     try {
-      const numericId = Number(contractId);
-      if (!Number.isInteger(numericId) || numericId <= 0) return;
-      const fresh = await this._sendAuthRequest(
-        { proposal_open_contract: 1, contract_id: numericId },
-        8000
-      );
-      const f = fresh && fresh.proposal_open_contract;
-      if (!f) return;
-
-      // Try each field in order of trustworthiness
-      const settlementTick =
-        (f.sell_spot != null && Number.isFinite(Number(f.sell_spot))) ? Number(f.sell_spot) :
-        (f.exit_tick_value != null && Number.isFinite(Number(f.exit_tick_value))) ? Number(f.exit_tick_value) :
-        (f.exit_spot != null && Number.isFinite(Number(f.exit_spot))) ? Number(f.exit_spot) :
-        null;
-
-      logger.info(`[SETTLE-AUTHORITATIVE] ${contractId} status=${f.status}`, {
-        settlementTick,
-        source: f.sell_spot != null ? 'sell_spot'
-               : f.exit_tick_value != null ? 'exit_tick_value'
-               : f.exit_spot != null ? 'exit_spot'
-               : 'none',
-        entry_spot: f.entry_spot,
-        entry_tick: f.entry_tick,
-        exit_tick: f.exit_tick,
-        exit_tick_value: f.exit_tick_value,
-        sell_spot: f.sell_spot,
-        exit_spot: f.exit_spot,
-        current_spot: f.current_spot,
-        profit: f.profit,
-        ALL_KEYS: Object.keys(f).join(','),
+      logger.info(`[SETTLE-LOCK] ${contractId} ${poc.status}`, {
+        symbol: poc.underlying,
+        exitTick,
+        exitSource,
+        entry_spot: entrySpot,
+        exit_tick: candidateExitTick,
+        exit_spot: candidateExitSpot,
+        current_spot: candidateCurrentSpot,
+        sell_spot: candidateSellSpot,
+        barrier: poc.barrier,
+        contract_type: poc.contract_type,
+        profit: poc.profit,
+        ALL_KEYS: Object.keys(poc).join(','),
       });
-
-      if (settlementTick != null) {
-        const existing = this._contractStates.get(contractId);
-        if (existing) {
-          existing.exitTick = settlementTick;
-          existing.settlementSource = f.sell_spot != null ? 'sell_spot'
-                                    : f.exit_tick_value != null ? 'exit_tick_value'
-                                    : 'exit_spot';
-          // Emit a correction event so frontend can update the display
-          try { this.emit('contractUpdate', existing); } catch (_) {}
-        }
-      }
-    } catch (err) {
-      logger.debug(`[SETTLE-AUTHORITATIVE] ${contractId} fetch failed: ${err.message}`);
-    }
-  }, 500);
-}
+    } catch (_) {}
   }
+
+  const state = {
+    contractId,
+    symbol: poc.underlying,
+    contractType: poc.contract_type,
+    status: poc.status,
+    currentSpot: poc.current_spot != null ? Number(poc.current_spot) : null,
+    entrySpot: poc.entry_spot != null ? Number(poc.entry_spot) : null,
+    currentProfit: poc.profit != null ? Number(poc.profit) : 0,
+    buyPrice: poc.buy_price != null ? Number(poc.buy_price) : null,
+    sellPrice: poc.sell_price != null ? Number(poc.sell_price) : null,
+    exitTick,
+    exitSource,
+    _settledAt: settledAt,
+    isSold: !!poc.is_sold,
+    isExpired: !!poc.is_expired,
+    isValidToSell: !!poc.is_valid_to_sell,
+    sellTime: poc.sell_time ? new Date(poc.sell_time * 1000) : null,
+    entryTime: poc.entry_tick_time ? new Date(poc.entry_tick_time * 1000) : null,
+    limitStopLoss,
+    limitTakeProfit,
+    raw: poc,
+    receivedAt: Date.now(),
+  };
+
+  this._contractStates.set(contractId, state);
+  this.metrics.contractUpdates++;
+  const count = (this._contractUpdateCounts.get(contractId) || 0) + 1;
+  this._contractUpdateCounts.set(contractId, count);
+  try { this.emit('contractUpdate', state); } catch (_) {}
+
+  await this._persistContractState(contractId, isFinal || forcePersist);
+
+  if (isFinal) {
+    this._contractSubscriptions.delete(contractId);
+    this._contractUpdateCounts.delete(contractId);
+    this.metrics.contractSubscriptions = this._contractSubscriptions.size;
+  }
+}
+ 
 
   async _persistContractState(contractId, force) {
     const key = String(contractId);
