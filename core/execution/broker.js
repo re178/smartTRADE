@@ -1,48 +1,4 @@
-// core/execution/broker.js – Stable Dual-WebSocket Deriv Broker
-//
-// [FIX-1] Emits trade.closed when a contract settles.
-// [FIX-2] _reconcileTradeStatus includes deriv_digital + idempotent emit.
-// [FIX-3] Multipliers [200, 400, 600, 800].
-// [FIX-4] placeMarketOrder: no duration_unit:'s' (InvalidExpiry).
-// [FIX-5] Portfolio cache (3s TTL) + invalidation on buy/sell/close.
-// [FIX-A] toDerivSymbol normalizes EURUSD ↔ EUR_USD.
-// [FIX-B] Cancellable timers in _ensureBalanceLoaded / _loadSymbolsWithTimeout.
-// [FIX-C] _ensureAuthReady re-checks _authState after _connectAuth.
-// [FIX-D] Symbol maps seeded from FALLBACK_SYMBOLS + no-underscore aliases.
-// [FIX-C1] placeMarketOrder: SL/TP price levels → currency amounts (2dp).
-// [FIX-C2] Portfolio requests: in-flight dedupe + RateLimit cooldown.
-// [FIX-H2] getCandles: removed adjust_start_time (M5 was returning 177/500).
-// [FIX-M5] _verifyContractStatus: exponential backoff on 'unknown' (60s → 15min).
-// [FILE-4.4] tick event includes mid. Synthetics in symbol map + watchlist.
-// [FILE-4.1] getCandles uses ticks_history with style='candles'.
-// [FIX-ICP] _sendAuthRequest clamps buy retries to 1; InvalidContractProposal
-//           is permanent. Proposal IDs are single-use.
-// [FIX-RECON-BUY] placeMarketOrder wraps buy with _reconcileOrphanBuy.
-// [FIX-ORPHAN] Periodic _sweepOrphanContracts adopts live contracts with no Trade doc.
-// [FIX-SWITCH] switchAccountType(newType) — demo ⇄ real. Guards on open positions,
-//           rolls back on failure, emits 'accountSwitched'.
-// [FIX-SYNTHETIC-TICKS] Deriv synthetic indices (R_10…R_100, 1HZ…, JD…, STPRNG…)
-//           deliver ticks with ONLY a `quote` field — no bid/ask. The previous
-//           `bid !== null && ask !== null` guard in _handlePublicMessage
-//           silently dropped every synthetic tick, so priceBuffer never fired
-//           'tick' for them → digitAnalyzer._onTick never ran → /api/digit had
-//           no data for R_* symbols → Digit Stream, manual trader, and digit-based
-//           bots were all blind on synthetics. The handler now falls back to
-//           `quote` when bid/ask are absent.
-// [FAST-PATH-PREWARM] Added four methods for one-shot proposal pre-warming:
-//           prewarmProposal, consumePrewarmedProposal, unprewarmProposal,
-//           buyPrewarmedProposal. Saves ~150ms per trade when the frontend
-//           pre-warms after each config change. Fully additive — no existing
-//           behavior changed. Cache TTL = 5s. Proposal IDs are single-use, so
-//           cache is consumed on successful buy. Falls back cleanly when cache
-//           is missing, stale, or params don't match.
-// [RULE-SET-2] prewarmProposal now extracts and returns `payout` from the
-//           Deriv proposal response. This enables break-even probability
-//           calculations for Rule Set 2 strategies A/B/C/D. Payout value is
-//           cached alongside proposalId/askPrice/spot and returned to the
-//           caller. If Deriv does not include a payout field, it falls back
-//           to null (frontend uses hardcoded table). No other behavior changed.
-
+// core/execution/broker.js 
 const WebSocket = require('ws');
 const axios = require('axios');
 const { EventEmitter } = require('events');
