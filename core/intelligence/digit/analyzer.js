@@ -15,6 +15,17 @@
 //     can distinguish "no new tick yet (feed healthy)" from "tick feed dead"
 //     and warn instead of silently hanging on the tick short-circuit.
 //
+// [FIX-R50-PRECISION] R_50 price hovers around ~81.xx, meaning at 2-decimal
+//   rounding the visible range is 81.00-81.99 — a very narrow band. With
+//   only 2 decimals the last digit clusters into 0-5 in short windows, so
+//   the cursor NEVER shows digits 6-9. Meanwhile Deriv's settlement uses
+//   higher precision, so trades settle on 6-9 while the cursor displays
+//   0-5 — making UNDER 6/7/8 look safe when it isn't. Fix: R_50 uses 4
+//   decimals (matches Deriv's actual quote precision). This only affects
+//   R_50 because other symbols (R_10 ~6500, R_25 ~2400, R_75 ~90000,
+//   R_100 ~2349) have wide price ranges where 2-decimal rounding still
+//   touches every digit.
+//
 // Emits 'digitUpdate' per tick, 'digitSignal' when edge exceeds threshold.
 
 'use strict';
@@ -44,6 +55,12 @@ function normalizeSymbol(sym) {
  * How many decimals to round the price to BEFORE extracting the last digit.
  * Must match the actual quote precision of each instrument — otherwise
  * toFixed() pads with trailing zeros and every tick yields digit 0.
+ *
+ * [FIX-R50-PRECISION] R_50 is the only synthetic whose typical price
+ * (~81.xx) is narrow enough that 2-decimal rounding clusters the last
+ * digit into 0-5. Deriv's actual quote carries more precision, so
+ * settlements happen on 6-9 while the cursor shows 0-5. Bumping R_50
+ * to 4 decimals restores the full 0-9 range and matches settlement.
  */
 function getDigitPrecision(symbol) {
   const clean = normalizeSymbol(symbol);
@@ -58,8 +75,9 @@ function getDigitPrecision(symbol) {
     XAUUSD: 2, XAGUSD: 3,
     // Crypto — varies
     BTCUSD: 2, ETHUSD: 2,
-    // Volatility indices — 2 decimals
-    R_10: 2, R_25: 2, R_50: 2, R_75: 2, R_100: 2,
+    // Volatility indices
+    // [FIX-R50-PRECISION] R_50 uses 4 decimals (was 2) — see file header.
+    R_10: 2, R_25: 2, R_50: 4, R_75: 2, R_100: 2,
     '1HZ10V': 2, '1HZ25V': 2, '1HZ50V': 2, '1HZ75V': 2, '1HZ100V': 2,
     '1HZ150V': 2, '1HZ250V': 2,
     // Jump / step indices — 2 decimals
@@ -314,9 +332,14 @@ class DigitAnalyzer extends EventEmitter {
     const digit = parseInt(formatted[formatted.length - 1], 10);
     if (!Number.isFinite(digit)) return;
 
+    // [FIX-R50-PRECISION] Enhanced first-tick log — shows raw mid AND
+    // formatted string so we can verify precision is working as intended.
     if (!this._lastWarnedPrecision.has(symbol)) {
       this._lastWarnedPrecision.set(symbol, true);
-      logger.info(`[DigitAnalyzer] ${symbol} → precision=${precision} (mid=${mid} → digit=${digit})`);
+      logger.info(
+        `[DigitAnalyzer] ${symbol} → precision=${precision} ` +
+        `(raw mid=${mid} → formatted=${formatted} → digit=${digit})`
+      );
     }
 
     let s = this._state.get(symbol);
