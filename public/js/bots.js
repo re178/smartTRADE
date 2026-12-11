@@ -34,6 +34,10 @@
 //   Phase badge on the running card is derived from inst.lastReason, so
 //   no runner changes are required to surface it. Sub-field descriptions
 //   are inline in the section header.
+//
+// [FIX-ADAPTIVE-CONFIGURABLE] The 6 new adaptive tuning fields are added
+//   to ADAPTIVE_FIELDS so they render in the Adaptive section (not the
+//   main fields section), each with sensible min/max hints.
 
 'use strict';
 
@@ -66,8 +70,14 @@
     'adaptiveEnabled',
     'adaptivePhaseDurationMs',
     'adaptiveDefaultStreakThreshold',
+    'adaptiveMinSamplesForLearning',
+    'adaptiveMinThreshold',
+    'adaptiveMaxThreshold',
+    'adaptiveMaxObservationBuffer',
     'adaptiveMaxConsecutiveLosses',
     'adaptiveRecoveryCooldownMs',
+    'adaptiveRecoveryStricterMultiplier',
+    'adaptivePostEntryCooldownMs',
   ];
 
   const TICK_PRESETS = [1, 2, 3, 5, 10];
@@ -312,7 +322,7 @@
           <div class="small text-muted mb-2">
             <strong>adaptiveEnabled = OFF</strong> → trade immediately on the fixed threshold (<code>adaptiveDefaultStreakThreshold</code>).<br>
             <strong>adaptiveEnabled = ON</strong> → OBSERVE for <code>adaptivePhaseDurationMs</code>, learn a run-length threshold, TRADE for the same duration, then REASSESS. Cycle repeats.
-            <br>Recovery is bot-local: on loss, entry pauses for <code>adaptiveRecoveryCooldownMs</code>, then re-entry requires <strong>1.5× the learned threshold</strong>. No stake escalation. Hard-stops after <code>adaptiveMaxConsecutiveLosses</code> consecutive losses — manual restart required.
+            <br>Recovery is bot-local: on loss, entry pauses for <code>adaptiveRecoveryCooldownMs</code>, then re-entry requires <strong>base threshold × adaptiveRecoveryStricterMultiplier</strong>. No stake escalation. Hard-stops after <code>adaptiveMaxConsecutiveLosses</code> consecutive losses — manual restart required.
             <br><em>Time values are in milliseconds: 60000 = 60s, 30000 = 30s.</em>
           </div>
         </div>`;
@@ -336,11 +346,23 @@
           if (key === 'adaptivePhaseDurationMs') {
             extras = { min: 5000, max: 3600000, step: 1000, title: 'Observation/trading phase in ms (60000 = 60s)' };
           } else if (key === 'adaptiveDefaultStreakThreshold') {
-            extras = { min: 2, max: 8, step: 1, title: 'Fixed-mode threshold; also the initial threshold before the first learn completes' };
+            extras = { min: 1, max: 9, step: 1, title: 'Fixed-mode threshold; also the initial threshold before the first learn completes' };
+          } else if (key === 'adaptiveMinSamplesForLearning') {
+            extras = { min: 1, max: 500, step: 1, title: 'Min ticks observed before a learned rule is trusted' };
+          } else if (key === 'adaptiveMinThreshold') {
+            extras = { min: 1, max: 9, step: 1, title: 'Clamp lower bound for learned/fixed threshold' };
+          } else if (key === 'adaptiveMaxThreshold') {
+            extras = { min: 1, max: 9, step: 1, title: 'Clamp upper bound for learned/fixed threshold' };
+          } else if (key === 'adaptiveMaxObservationBuffer') {
+            extras = { min: 50, max: 5000, step: 50, title: 'Rolling observation-buffer cap' };
           } else if (key === 'adaptiveMaxConsecutiveLosses') {
             extras = { min: 1, max: 20, step: 1, title: 'Suspend after this many consecutive losses. Manual restart required to resume.' };
           } else if (key === 'adaptiveRecoveryCooldownMs') {
             extras = { min: 0, max: 600000, step: 1000, title: 'Cooldown after a loss before re-entry is allowed (ms)' };
+          } else if (key === 'adaptiveRecoveryStricterMultiplier') {
+            extras = { min: 1.0, max: 3.0, step: 0.1, title: 'Threshold × this while in recovery (e.g. 1.5 = 50% stricter)' };
+          } else if (key === 'adaptivePostEntryCooldownMs') {
+            extras = { min: 0, max: 60000, step: 500, title: 'Cooldown after every ENTER before the next fire (ms)' };
           }
           return buildField(key, val, extras);
         }).join('');
@@ -476,9 +498,6 @@
     return !!(inst && inst.recovery && inst.recovery.enabled);
   }
 
-  // [FIX-SHADOW-PHASE-UI] Resolve the stake that the NEXT fire will use.
-  // Recovery takes precedence over compound when both would be active
-  // (mutually exclusive at start, but defensive).
   function nextFireStake(inst) {
     const shadow = inst.shadow;
     const compound = inst.compound;
@@ -501,9 +520,6 @@
     return realStake;
   }
 
-  // ─────────────────────────────────────────────────────────────
-  //  Shadow rendering — state-aware (unchanged)
-  // ─────────────────────────────────────────────────────────────
   function renderShadowBlock(inst) {
     if (!hasShadow(inst)) return { badge: '', detail: '', sequence: '', progress: '' };
 
@@ -514,7 +530,6 @@
     const shadowStake = Number(inst.config && inst.config.shadowStake) || 0.35;
     const realStake = nextFireStake(inst);
 
-    // Observational mode — unchanged rendering
     if (shadow.mode === 'observational') {
       const badge = `<span class="badge bg-secondary ms-1" title="Observing real outcomes without gating">OBS</span>`;
       const detail = `<div class="small text-muted mt-1" style="font-size:0.72rem;">
@@ -524,10 +539,8 @@
       return { badge, detail, sequence: seq, progress: '' };
     }
 
-    // Gated mode — three sub-states
     const gateMet = gate > 0 && wins >= gate;
 
-    // State A: post-win real mode
     if (shadow.shadowRequired === false) {
       const badge = `<span class="badge bg-success ms-1" title="Real wins continue directly; only a real loss triggers re-shadow">REAL</span>`;
       const detail = `<div class="small text-success mt-1" style="font-size:0.72rem;">
@@ -537,7 +550,6 @@
       return { badge, detail, sequence: renderSequence(shadow.sequence), progress: '' };
     }
 
-    // State B: gate met
     if (gateMet) {
       const badge = `<span class="badge bg-success ms-1" title="Gate met — next fire is a real trade">GATE MET</span>`;
       const detail = `<div class="small text-success mt-1" style="font-size:0.72rem;">
@@ -547,7 +559,6 @@
       return { badge, detail, sequence: renderSequence(shadow.sequence), progress };
     }
 
-    // State C: accumulating shadow wins
     const badge = `<span class="badge bg-warning text-dark ms-1" title="Accumulating shadow-phase wins">SHADOW ${wins}/${gate}</span>`;
     const detail = `<div class="small text-warning mt-1" style="font-size:0.72rem;">
       <i class="fas fa-user-secret me-1"></i>Shadow phase · <strong>${wins}/${gate}</strong> wins · next fire <strong>$${shadowStake.toFixed(2)}</strong>
@@ -579,9 +590,6 @@
     </div>`;
   }
 
-  // ─────────────────────────────────────────────────────────────
-  //  Compound rendering
-  // ─────────────────────────────────────────────────────────────
   function renderCompoundBlock(inst) {
     if (!hasCompound(inst)) return { detail: '', progress: '' };
 
@@ -622,9 +630,6 @@
     return { detail, progress };
   }
 
-  // ─────────────────────────────────────────────────────────────
-  //  [FEATURE-RECOVERY-UI] Recovery rendering
-  // ─────────────────────────────────────────────────────────────
   function renderRecoveryBlock(inst) {
     if (!hasRecovery(inst)) return { detail: '' };
 
@@ -660,13 +665,6 @@
     return { detail };
   }
 
-  // ─────────────────────────────────────────────────────────────
-  //  [FEATURE-ADAPTIVE-UI] Adaptive rendering
-  //
-  //  Reads inst.lastReason (already populated by runner) and maps the
-  //  common phase markers to a colored badge. Also produces a short
-  //  detail line for the current phase. No runner changes required.
-  // ─────────────────────────────────────────────────────────────
   function renderAdaptiveBlock(inst) {
     const cfg = (inst && inst.config) || {};
     if (cfg.adaptiveEnabled !== true) return { badge: '', detail: '' };
@@ -708,9 +706,6 @@
     return { badge, detail };
   }
 
-  // ─────────────────────────────────────────────────────────────
-  //  Running bot card
-  // ─────────────────────────────────────────────────────────────
   function renderRunningBots() {
     const container = document.getElementById('runningBotsContainer');
     if (!container) return;
@@ -734,7 +729,6 @@
         peak > 0 ? `Peak +$${peak.toFixed(2)}` : null,
       ].filter(Boolean).join(' · ');
 
-      // Flip status
       const flipEnabled = !!cfg.flipEnabled;
       const flipped = !!s.flipped;
       const flipBadge = flipEnabled
@@ -752,13 +746,11 @@
            </div>`
         : '';
 
-      // Shadow + compound + recovery + adaptive blocks
       const shadowBlock = renderShadowBlock(inst);
       const compoundBlock = renderCompoundBlock(inst);
       const recoveryBlock = renderRecoveryBlock(inst);
       const adaptiveBlock = renderAdaptiveBlock(inst);
 
-      // [FIX-FORCE-REAL-UI] Manual override button — only on gated-shadow cards.
       const showForceReal = !!(inst.shadow && inst.shadow.mode === 'gated');
       const forceRealBtn = showForceReal
         ? `<button class="btn btn-sm btn-warning w-100" data-force-real="${inst.instanceId}"
@@ -841,9 +833,6 @@
     });
   }
 
-  // ─────────────────────────────────────────────────────────────
-  //  Runs table — [FEATURE-RECOVERY-UI] Rec column added
-  // ─────────────────────────────────────────────────────────────
   function renderRuns(runs) {
     const container = document.getElementById('botRunsContainer');
     if (!container) return;
@@ -859,7 +848,6 @@
         ? '<span class="badge bg-warning text-dark">F</span>'
         : '<span class="text-muted small">N</span>';
 
-      // Shadow gate-at-entry indicator
       let shadowLabel = '<span class="text-muted small">—</span>';
       if (r.shadowEnabled) {
         const gate = Number(r.gateAtEntry) || 0;
@@ -871,7 +859,6 @@
         shadowLabel = `<span class="badge bg-secondary" title="${title}" style="font-size:0.75em;">G${gate}</span>`;
       }
 
-      // [FEATURE-RECOVERY-UI] Recovery-phase indicator
       let recoveryLabel = '<span class="text-muted small">—</span>';
       if (r.recoveryPhase) {
         const step = Number(r.recoveryStep) || null;
@@ -882,7 +869,6 @@
         recoveryLabel = '<span class="text-muted small" title="Recovery enabled but this was a normal trade">·</span>';
       }
 
-      // Stake cell — tag shadow-phase trades
       const stakeNum = Number(r.stake) || 0;
       const isShadowPhase = !!r.shadowPhase;
       const shadowPhaseBadge = isShadowPhase
