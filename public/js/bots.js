@@ -26,6 +26,14 @@
 // [FEATURE-RECOVERY-UI] Threshold Switch Recovery config section,
 //   running-card status line, and "Rec" column in the runs table.
 //   Sub-fields collapse when recoveryEnabled is unchecked.
+//
+// [FEATURE-ADAPTIVE-UI] Adaptive Observation Cycle config section and
+//   running-card phase badge. Applies to the 9 adaptive Over/Under bots
+//   (assetClass synthetic_digit). Sub-fields are always visible because
+//   adaptiveDefaultStreakThreshold is used in both ON and OFF modes.
+//   Phase badge on the running card is derived from inst.lastReason, so
+//   no runner changes are required to surface it. Sub-field descriptions
+//   are inline in the section header.
 
 'use strict';
 
@@ -53,6 +61,13 @@
     'recoveryBarrier',
     'recoverySide',
     'recoveryTrades',
+  ];
+  const ADAPTIVE_FIELDS = [
+    'adaptiveEnabled',
+    'adaptivePhaseDurationMs',
+    'adaptiveDefaultStreakThreshold',
+    'adaptiveMaxConsecutiveLosses',
+    'adaptiveRecoveryCooldownMs',
   ];
 
   const TICK_PRESETS = [1, 2, 3, 5, 10];
@@ -120,7 +135,7 @@
 
     const groups = {
       fx: { label: 'FX Multiplier Bots', color: '#1a73e8', bots: [] },
-      synthetic_digit: { label: 'Synthetic Digit Bots (Even/Odd, Over/Under, Match/Differs)', color: '#9333ea', bots: [] },
+      synthetic_digit: { label: 'Synthetic Digit Bots (Adaptive Over/Under · 9 barriers)', color: '#9333ea', bots: [] },
       synthetic_binary: { label: 'Synthetic Rise/Fall & Volatility Bots', color: '#d97706', bots: [] },
     };
     for (const b of _bots) if (groups[b.assetClass]) groups[b.assetClass].bots.push(b);
@@ -222,6 +237,7 @@
       const flipEntries = [];
       const ticksEntries = [];
       const recoveryEntries = [];
+      const adaptiveEntries = [];
       const mainEntries = [];
       for (const [key, val] of Object.entries(cfg)) {
         if (val === null || val === undefined) continue;
@@ -230,6 +246,7 @@
         else if (FLIP_FIELDS.indexOf(key) >= 0) flipEntries.push([key, val]);
         else if (TICKS_FIELDS.indexOf(key) >= 0) ticksEntries.push([key, val]);
         else if (RECOVERY_FIELDS.indexOf(key) >= 0) recoveryEntries.push([key, val]);
+        else if (ADAPTIVE_FIELDS.indexOf(key) >= 0) adaptiveEntries.push([key, val]);
         else mainEntries.push([key, val]);
       }
 
@@ -283,6 +300,50 @@
             }).join('')}
           </div>
         </div>`;
+      }
+
+      // ── [FEATURE-ADAPTIVE-UI] Adaptive Observation Cycle group ──
+      if (adaptiveEntries.length > 0) {
+        html += `<div class="col-12 mt-3 mb-1">
+          <hr class="mt-1 mb-2"/>
+          <div class="small fw-bold text-uppercase text-muted" style="letter-spacing:0.05em;">
+            <i class="fas fa-brain me-1"></i> Adaptive Observation Cycle
+          </div>
+          <div class="small text-muted mb-2">
+            <strong>adaptiveEnabled = OFF</strong> → trade immediately on the fixed threshold (<code>adaptiveDefaultStreakThreshold</code>).<br>
+            <strong>adaptiveEnabled = ON</strong> → OBSERVE for <code>adaptivePhaseDurationMs</code>, learn a run-length threshold, TRADE for the same duration, then REASSESS. Cycle repeats.
+            <br>Recovery is bot-local: on loss, entry pauses for <code>adaptiveRecoveryCooldownMs</code>, then re-entry requires <strong>1.5× the learned threshold</strong>. No stake escalation. Hard-stops after <code>adaptiveMaxConsecutiveLosses</code> consecutive losses — manual restart required.
+            <br><em>Time values are in milliseconds: 60000 = 60s, 30000 = 30s.</em>
+          </div>
+        </div>`;
+
+        const enabledEntry = adaptiveEntries.find(([k]) => k === 'adaptiveEnabled');
+        const subEntries = adaptiveEntries.filter(([k]) => k !== 'adaptiveEnabled');
+        const enabledVal = enabledEntry ? enabledEntry[1] : false;
+
+        html += `<div class="col-12 col-md-4 mt-2">
+          <div class="form-check form-switch">
+            <input class="form-check-input" type="checkbox" role="switch" name="adaptiveEnabled"
+                   id="botfield_adaptiveEnabled" ${enabledVal ? 'checked' : ''}>
+            <label class="form-check-label small fw-bold" for="botfield_adaptiveEnabled">
+              <i class="fas fa-brain me-1"></i>adaptiveEnabled
+            </label>
+          </div>
+        </div>`;
+
+        html += subEntries.map(([key, val]) => {
+          let extras = null;
+          if (key === 'adaptivePhaseDurationMs') {
+            extras = { min: 5000, max: 3600000, step: 1000, title: 'Observation/trading phase in ms (60000 = 60s)' };
+          } else if (key === 'adaptiveDefaultStreakThreshold') {
+            extras = { min: 2, max: 8, step: 1, title: 'Fixed-mode threshold; also the initial threshold before the first learn completes' };
+          } else if (key === 'adaptiveMaxConsecutiveLosses') {
+            extras = { min: 1, max: 20, step: 1, title: 'Suspend after this many consecutive losses. Manual restart required to resume.' };
+          } else if (key === 'adaptiveRecoveryCooldownMs') {
+            extras = { min: 0, max: 600000, step: 1000, title: 'Cooldown after a loss before re-entry is allowed (ms)' };
+          }
+          return buildField(key, val, extras);
+        }).join('');
       }
 
       // ── Compound group ──
@@ -391,6 +452,10 @@
           toggle();
         }
       }
+
+      // [FEATURE-ADAPTIVE-UI] No toggle for adaptive sub-fields — all are
+      // always visible because adaptiveDefaultStreakThreshold is used in
+      // both ON and OFF modes.
     }
 
     if (form) { form.style.display = 'block'; form.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
@@ -596,6 +661,54 @@
   }
 
   // ─────────────────────────────────────────────────────────────
+  //  [FEATURE-ADAPTIVE-UI] Adaptive rendering
+  //
+  //  Reads inst.lastReason (already populated by runner) and maps the
+  //  common phase markers to a colored badge. Also produces a short
+  //  detail line for the current phase. No runner changes required.
+  // ─────────────────────────────────────────────────────────────
+  function renderAdaptiveBlock(inst) {
+    const cfg = (inst && inst.config) || {};
+    if (cfg.adaptiveEnabled !== true) return { badge: '', detail: '' };
+
+    const reason = String((inst && inst.lastReason) || '');
+    let badgeText = 'ADAPTIVE';
+    let badgeCls = 'bg-info text-dark';
+    let detailText = reason;
+    let title = 'Adaptive Over/Under bot';
+
+    if (reason.indexOf('observing') >= 0) {
+      badgeText = 'OBSERVING';
+      badgeCls = 'bg-warning text-dark';
+      title = 'Observation phase — learning entry threshold';
+    } else if (reason.indexOf('reassess') >= 0 || reason.indexOf('REASSESS') >= 0) {
+      badgeText = 'REASSESS';
+      badgeCls = 'bg-secondary';
+      title = 'Re-entering observation phase';
+    } else if (reason.indexOf('suspended') >= 0) {
+      badgeText = 'SUSPENDED';
+      badgeCls = 'bg-danger';
+      title = 'Hard-stop — too many consecutive losses. Manual restart required.';
+    } else if (reason.indexOf('RECOVERY') >= 0 || reason.indexOf('recovery cooldown') >= 0) {
+      badgeText = 'RECOVERY';
+      badgeCls = 'bg-warning text-dark';
+      title = 'Recovery mode — stricter threshold, entry cooldown active';
+    } else if (reason.indexOf('losing streak') >= 0 || reason.indexOf('TRADE PLACED') >= 0 || reason.indexOf('observation complete') >= 0) {
+      badgeText = 'TRADING';
+      badgeCls = 'bg-success';
+      title = 'Trading phase — watching for the entry threshold';
+    }
+
+    const badge = `<span class="badge ${badgeCls} ms-1" title="${title}">${badgeText}</span>`;
+    const detail = detailText
+      ? `<div class="small mt-1" style="font-size:0.72rem; color:#6b7280;">
+           <i class="fas fa-brain me-1"></i>${detailText}
+         </div>`
+      : '';
+    return { badge, detail };
+  }
+
+  // ─────────────────────────────────────────────────────────────
   //  Running bot card
   // ─────────────────────────────────────────────────────────────
   function renderRunningBots() {
@@ -639,10 +752,11 @@
            </div>`
         : '';
 
-      // Shadow + compound + recovery blocks
+      // Shadow + compound + recovery + adaptive blocks
       const shadowBlock = renderShadowBlock(inst);
       const compoundBlock = renderCompoundBlock(inst);
       const recoveryBlock = renderRecoveryBlock(inst);
+      const adaptiveBlock = renderAdaptiveBlock(inst);
 
       // [FIX-FORCE-REAL-UI] Manual override button — only on gated-shadow cards.
       const showForceReal = !!(inst.shadow && inst.shadow.mode === 'gated');
@@ -661,7 +775,7 @@
         <div class="card-body p-3">
           <div class="d-flex justify-content-between align-items-start">
             <div style="flex:1;">
-              <h6 class="mb-1">${inst.name} ${ticksBadge}${flipBadge}${shadowBlock.badge} <span class="badge bg-success ms-2">RUNNING</span></h6>
+              <h6 class="mb-1">${inst.name} ${ticksBadge}${adaptiveBlock.badge}${flipBadge}${shadowBlock.badge} <span class="badge bg-success ms-2">RUNNING</span></h6>
               <div class="small text-muted">${inst.symbol} · ${inst.instanceId}</div>
               <div class="small mt-1">
                 Runs <strong>${s.runs}</strong> · Entries <strong>${s.entries}</strong> ·
@@ -672,6 +786,7 @@
                 <i class="fas fa-shield-halved me-1"></i>${riskLine || 'no risk limits'}
               </div>
               ${phaseLine}
+              ${adaptiveBlock.detail}
               ${recoveryBlock.detail}
               ${compoundBlock.detail}
               ${compoundBlock.progress}
