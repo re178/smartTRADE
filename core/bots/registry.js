@@ -8,20 +8,23 @@
 // own entry threshold from live tick behaviour during a 1-minute observation
 // window, trades for 1 minute, then re-observes. Recovery is bot-local:
 // on loss, entries pause, and re-entry requires a STRICTER threshold than
-// the base rule (1.5×). No stake escalation is ever applied here — that
-// would be handled at the runner level if enabled, and is disabled by
-// default for these bots.
+// the base rule (default 1.5×, configurable). No stake escalation is ever
+// applied here — that would be handled at the runner level if enabled,
+// and is disabled by default for these bots.
 //
 // Adaptive OFF: the bot uses adaptiveDefaultStreakThreshold as a fixed
 // rule and skips the observation phase entirely — trading begins on the
 // first cycle. Adaptive ON: full cycle.
 //
-// Persistence note: all bots share the same helper functions as the
-// previous registry — only the BOTS map changed. The 22 old bots are
-// gone; if any of them are wanted back, recover the entry from version
-// control. RISK_DEFAULTS / COMPOUND_DEFAULTS / RECOVERY_DEFAULTS are
-// unchanged. Adaptive bots explicitly set stopAfterLosses=0 to disable
-// runner-level loss-count auto-stop (they manage their own recovery).
+// [FIX-ADAPTIVE-CONFIGURABLE] All previously hardcoded thresholds in the
+// adaptive logic are now config fields (present in defaultConfig, therefore
+// rendered in the form and submitted at Start):
+//   adaptiveMinSamplesForLearning      — min ticks before a learned rule is trusted
+//   adaptiveMinThreshold               — clamp lower bound for learned threshold
+//   adaptiveMaxThreshold               — clamp upper bound for learned threshold
+//   adaptiveMaxObservationBuffer       — rolling observation buffer cap
+//   adaptiveRecoveryStricterMultiplier — how much stricter the recovery threshold is
+//   adaptivePostEntryCooldownMs        — cooldown after every ENTER before the next fire
 
 'use strict';
 
@@ -277,11 +280,6 @@ function enterAccumulator(growthRate, config, reason) {
 // ADAPTIVE OVER/UNDER — shared helpers
 // ════════════════════════════════════════════════════════════════
 
-/**
- * Digits that LOSE for this (side, barrier) combination.
- *   OVER N   wins on N+1..9  →  loses on 0..N
- *   UNDER N  wins on 0..N-1  →  loses on N..9
- */
 function getLosingDigits(side, barrier) {
   const b = Number(barrier);
   const out = [];
@@ -293,10 +291,6 @@ function getLosingDigits(side, barrier) {
   return out;
 }
 
-/**
- * Length of the current consecutive run of losing digits at the tail of
- * recentDigits. Returns 0 if the newest digit is a winning digit.
- */
 function currentLosingStreak(recentDigits, side, barrier) {
   if (!recentDigits || recentDigits.length === 0) return 0;
   const losingSet = new Set(getLosingDigits(side, barrier));
@@ -310,17 +304,15 @@ function currentLosingStreak(recentDigits, side, barrier) {
   return streak;
 }
 
-/**
- * Derive an entry threshold from observed digits.
- * Rule: threshold = ceil(mean losing-run-length), clamped to [2, 8].
- * Falls back to safe defaults if observation was too thin.
- */
-function deriveRuleFromObservation(observationDigits, side, barrier) {
-  const minSamples = 10;
+function deriveRuleFromObservation(observationDigits, side, barrier, config) {
+  const c = config || {};
+  const minSamples = Math.max(1, Number(c.adaptiveMinSamplesForLearning) || 10);
+  const minTh = Math.max(1, Number(c.adaptiveMinThreshold) || 2);
+  const maxTh = Math.max(minTh, Number(c.adaptiveMaxThreshold) || 8);
 
   if (!Array.isArray(observationDigits) || observationDigits.length < minSamples) {
     return {
-      streakThreshold: 3,
+      streakThreshold: minTh,
       source: 'default_insufficient',
       sampleSize: observationDigits ? observationDigits.length : 0,
     };
@@ -328,7 +320,6 @@ function deriveRuleFromObservation(observationDigits, side, barrier) {
 
   const losingSet = new Set(getLosingDigits(side, barrier));
 
-  // Find all COMPLETE runs of losing digits in the observation.
   const runs = [];
   let current = 0;
   for (const d of observationDigits) {
@@ -339,14 +330,10 @@ function deriveRuleFromObservation(observationDigits, side, barrier) {
       current = 0;
     }
   }
-  // Intentionally do NOT push the in-progress tail run — it might not
-  // have ended yet, which would bias the average downward.
 
   if (runs.length === 0) {
-    // Losing digits were so rare that they never formed a complete run.
-    // When they DO occur, even 2-in-a-row is a strong signal.
     return {
-      streakThreshold: 2,
+      streakThreshold: minTh,
       source: 'default_rare',
       sampleSize: observationDigits.length,
       runCount: 0,
@@ -358,7 +345,7 @@ function deriveRuleFromObservation(observationDigits, side, barrier) {
   const median = sorted[Math.floor(sorted.length / 2)];
   const p75 = sorted[Math.floor(sorted.length * 0.75)] || sorted[sorted.length - 1];
 
-  const threshold = Math.max(2, Math.min(8, Math.ceil(mean)));
+  const threshold = Math.max(minTh, Math.min(maxTh, Math.ceil(mean)));
 
   return {
     streakThreshold: threshold,
@@ -371,11 +358,6 @@ function deriveRuleFromObservation(observationDigits, side, barrier) {
   };
 }
 
-/**
- * Lazy-initialize per-instance adaptive state. Every bot instance
- * (Over 0, Under 8, etc.) gets its own adaptiveState object — they do
- * NOT share anything through this path.
- */
 function ensureAdaptiveState(ctx) {
   const a = ctx.adaptiveState;
   if (!a._initialized) {
@@ -399,12 +381,7 @@ function ensureAdaptiveState(ctx) {
   return a;
 }
 
-/**
- * Accumulate new digits into the observation buffer.
- * Uses lastTickAt as the primary "new tick" signal so this still works
- * after the analyzer's sampleSize caps at MAX_HISTORY (1000).
- */
-function accumulateObservation(adaptive, dv) {
+function accumulateObservation(adaptive, dv, config) {
   const currentSampleSize = Number(dv.sampleSize) || 0;
   const currentLastTickAt = Number(dv.lastTickAt) || 0;
 
@@ -425,18 +402,16 @@ function accumulateObservation(adaptive, dv) {
     : [recent[recent.length - 1]];
 
   for (const d of newDigits) adaptive.observationDigits.push(d);
-  if (adaptive.observationDigits.length > 500) {
-    adaptive.observationDigits = adaptive.observationDigits.slice(-500);
+
+  const bufCap = Math.max(50, Number((config || {}).adaptiveMaxObservationBuffer) || 500);
+  if (adaptive.observationDigits.length > bufCap) {
+    adaptive.observationDigits = adaptive.observationDigits.slice(-bufCap);
   }
 
   adaptive.lastSeenSampleSize = currentSampleSize;
   adaptive.lastSeenTickAt = currentLastTickAt;
 }
 
-/**
- * Read runner-level stats to detect wins/losses that happened since the
- * last evaluate() call. Updates recovery state accordingly.
- */
 function updateAdaptiveRecovery(adaptive, stats, config) {
   const wins = Number(stats.wins) || 0;
   const losses = Number(stats.losses) || 0;
@@ -464,9 +439,6 @@ function updateAdaptiveRecovery(adaptive, stats, config) {
   }
 }
 
-/**
- * Core evaluate implementation shared by all 9 adaptive bots.
- */
 function evaluateAdaptiveBot(ctx, side, barrier) {
   const dv = sanitizeDigitView(ctx.digitView);
   if (!dv) return wait('Corrupt or missing digit data');
@@ -475,17 +447,14 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
   const stats = ctx.stats;
   const adaptive = ensureAdaptiveState(ctx);
 
-  // 1. Trade-close detection → recovery state update
   updateAdaptiveRecovery(adaptive, stats, config);
 
   const now = Date.now();
   const adaptiveOn = config.adaptiveEnabled === true;
   const phaseDuration = Number(config.adaptivePhaseDurationMs) || 60000;
 
-  // 2. Adaptive phase management (only when adaptive is ON)
   if (adaptiveOn) {
     if (!adaptive._wasAdaptive) {
-      // Fresh entry into adaptive mode (initial start or mid-session toggle)
       adaptive._wasAdaptive = true;
       adaptive.phase = 'observing';
       adaptive.phaseStartedAt = now;
@@ -498,10 +467,10 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
     const phaseElapsed = now - adaptive.phaseStartedAt;
 
     if (adaptive.phase === 'observing') {
-      accumulateObservation(adaptive, dv);
+      accumulateObservation(adaptive, dv, config);
 
       if (phaseElapsed >= phaseDuration) {
-        adaptive.derivedRule = deriveRuleFromObservation(adaptive.observationDigits, side, barrier);
+        adaptive.derivedRule = deriveRuleFromObservation(adaptive.observationDigits, side, barrier, config);
         adaptive.phase = 'trading';
         adaptive.phaseStartedAt = now;
         return wait(
@@ -524,17 +493,17 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
       return wait(`${side} ${barrier}: reassess — new observation phase started`);
     }
   } else {
-    // Adaptive OFF → fixed rule, no observation phase
     adaptive._wasAdaptive = false;
     if (!adaptive.derivedRule || adaptive.derivedRule.source !== 'fixed') {
+      const minTh = Math.max(1, Number(config.adaptiveMinThreshold) || 2);
+      const maxTh = Math.max(minTh, Number(config.adaptiveMaxThreshold) || 8);
       adaptive.derivedRule = {
-        streakThreshold: Math.max(2, Math.min(8, Number(config.adaptiveDefaultStreakThreshold) || 3)),
+        streakThreshold: Math.max(minTh, Math.min(maxTh, Number(config.adaptiveDefaultStreakThreshold) || 3)),
         source: 'fixed',
       };
     }
   }
 
-  // 3. Common trading path — cooldowns, loss cap, entry condition
   if (now < adaptive.postLossCooldownUntil) {
     const remaining = Math.ceil((adaptive.postLossCooldownUntil - now) / 1000);
     return wait(`${side} ${barrier}: recovery cooldown ${remaining}s`);
@@ -554,8 +523,9 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
 
   const currentStreak = currentLosingStreak(dv.recentDigits, side, barrier);
   const baseThreshold = adaptive.derivedRule.streakThreshold;
+  const recoveryMultiplier = Math.max(1, Number(config.adaptiveRecoveryStricterMultiplier) || 1.5);
   const requiredThreshold = adaptive.inRecovery
-    ? Math.ceil(baseThreshold * 1.5)
+    ? Math.ceil(baseThreshold * recoveryMultiplier)
     : baseThreshold;
 
   if (currentStreak < requiredThreshold) {
@@ -565,15 +535,14 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
     );
   }
 
-  // 4. ENTER
   const contractType = side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
   const recoveryTag = adaptive.inRecovery ? ', RECOVERY' : '';
   const reason =
     `${side} ${barrier}: ${currentStreak}-tick persistence ` +
     `(threshold=${requiredThreshold}, source=${adaptive.derivedRule.source}${recoveryTag})`;
 
-  // Guard against rapid-fire re-entry within the same cycle window.
-  adaptive.postEntryCooldownUntil = now + 5000;
+  const entryCooldownMs = Math.max(0, Number(config.adaptivePostEntryCooldownMs) || 5000);
+  adaptive.postEntryCooldownUntil = now + entryCooldownMs;
 
   return enterDigitBarrier(contractType, barrier, config, reason);
 }
@@ -582,15 +551,10 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
 // BOTS — 9 adaptive Over/Under bots
 // ════════════════════════════════════════════════════════════════
 
-/**
- * Factory for one adaptive Over/Under bot. Each bot's evaluate() closes
- * over `side` and `barrier`, and uses only the caller's own per-instance
- * adaptiveState. No shared state across bots.
- */
 function makeAdaptiveBot(id, name, side, barrier, description) {
   const theoreticalWinRate = side === 'OVER'
-    ? (10 - barrier - 1) / 10    // digits N+1..9
-    : barrier / 10;              // digits 0..N-1
+    ? (10 - barrier - 1) / 10
+    : barrier / 10;
   return {
     id,
     name,
@@ -605,13 +569,21 @@ function makeAdaptiveBot(id, name, side, barrier, description) {
       durationTicks: 1,
 
       // ── Adaptive mode ──
-      // adaptiveEnabled: false → use fixed defaultStreakThreshold, no observation phase.
-      // adaptiveEnabled: true  → OBSERVE 1min → LEARN → TRADE 1min → REASSESS.
       adaptiveEnabled: false,
-      adaptivePhaseDurationMs: 60000,        // 1 minute (was 5 in proposal; user-corrected)
-      adaptiveDefaultStreakThreshold: 3,     // fixed-mode fallback + safe initial threshold
-      adaptiveMaxConsecutiveLosses: 5,       // suspend after N consecutive losses
-      adaptiveRecoveryCooldownMs: 30000,     // pause after a loss before re-entry is allowed
+      adaptivePhaseDurationMs: 60000,
+      adaptiveDefaultStreakThreshold: 3,
+
+      // ── Learning parameters (all user-configurable) ──
+      adaptiveMinSamplesForLearning: 10,
+      adaptiveMinThreshold: 2,
+      adaptiveMaxThreshold: 8,
+      adaptiveMaxObservationBuffer: 500,
+
+      // ── Recovery behaviour (all user-configurable) ──
+      adaptiveMaxConsecutiveLosses: 5,
+      adaptiveRecoveryCooldownMs: 30000,
+      adaptiveRecoveryStricterMultiplier: 1.5,
+      adaptivePostEntryCooldownMs: 5000,
 
       // ── Override session-level auto-stops (this bot manages itself) ──
       stopAfterLosses: 0,
