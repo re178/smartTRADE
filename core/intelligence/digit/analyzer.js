@@ -26,6 +26,16 @@
 //   R_100 ~2349) have wide price ranges where 2-decimal rounding still
 //   touches every digit.
 //
+// [FIX-PRECISION-MAP-KEY] The original [FIX-R50-PRECISION] patch changed
+//   R_50's value in the precision map to 4, but the lookup key was
+//   normalized (underscore stripped → 'R50') while the map keys still
+//   carried the underscore ('R_50'). So the lookup silently missed and
+//   fell back to the default of 2 — the intended R50 fix never took effect.
+//   The fix: build the map once with NORMALIZED keys at module load, so
+//   any input form ('R_50', 'R50', 'r_50', 'frxR_50') resolves correctly.
+//   Numeric values are unchanged for every symbol. Only the resolution
+//   path changed.
+//
 // Emits 'digitUpdate' per tick, 'digitSignal' when edge exceeds threshold.
 
 'use strict';
@@ -61,30 +71,51 @@ function normalizeSymbol(sym) {
  * digit into 0-5. Deriv's actual quote carries more precision, so
  * settlements happen on 6-9 while the cursor shows 0-5. Bumping R_50
  * to 4 decimals restores the full 0-9 range and matches settlement.
+ *
+ * [FIX-PRECISION-MAP-KEY] The map below is intentionally written with
+ * RAW symbol keys (including underscores) for readability, and then
+ * normalized once at module load via buildDigitPrecisionMap(). This
+ * means the runtime lookup always uses the same normalizeSymbol() as
+ * the rest of the analyzer, and future symbols with underscores will
+ * resolve correctly without needing both forms spelled out.
  */
+const RAW_DIGIT_PRECISION_MAP = {
+  // FX majors — 5 decimals
+  EURUSD: 5, GBPUSD: 5, AUDUSD: 5, NZDUSD: 5, USDCHF: 5, USDCAD: 5,
+  EURGBP: 5, EURAUD: 5, EURNZD: 5, GBPAUD: 5, GBPNZD: 5, AUDNZD: 5,
+  AUDCAD: 5, AUDCHF: 5, NZDCAD: 5, NZDCHF: 5, CADCHF: 5,
+  // JPY pairs — 3 decimals
+  USDJPY: 3, EURJPY: 3, GBPJPY: 3, AUDJPY: 3, NZDJPY: 3, CADJPY: 3, CHFJPY: 3,
+  // Metals — varies
+  XAUUSD: 2, XAGUSD: 3,
+  // Crypto — varies
+  BTCUSD: 2, ETHUSD: 2,
+  // Volatility indices
+  // [FIX-R50-PRECISION] R_50 uses 4 decimals (was 2) — see file header.
+  R_10: 2, R_25: 2, R_50: 4, R_75: 2, R_100: 2,
+  '1HZ10V': 2, '1HZ25V': 2, '1HZ50V': 2, '1HZ75V': 2, '1HZ100V': 2,
+  '1HZ150V': 2, '1HZ250V': 2,
+  // Jump / step indices — 2 decimals
+  JD10: 2, JD25: 2, JD50: 2, JD75: 2, JD100: 2,
+  STPRNG: 2, 'STPRNG100': 2,
+};
+
+/**
+ * Normalized-key precision lookup. Built once at module load.
+ * Guarantees that getDigitPrecision('R_50') === getDigitPrecision('R50') === 4.
+ */
+const DIGIT_PRECISION_MAP = (() => {
+  const out = Object.create(null);
+  for (const [rawKey, value] of Object.entries(RAW_DIGIT_PRECISION_MAP)) {
+    out[normalizeSymbol(rawKey)] = value;
+  }
+  return out;
+})();
+
 function getDigitPrecision(symbol) {
   const clean = normalizeSymbol(symbol);
-  const map = {
-    // FX majors — 5 decimals
-    EURUSD: 5, GBPUSD: 5, AUDUSD: 5, NZDUSD: 5, USDCHF: 5, USDCAD: 5,
-    EURGBP: 5, EURAUD: 5, EURNZD: 5, GBPAUD: 5, GBPNZD: 5, AUDNZD: 5,
-    AUDCAD: 5, AUDCHF: 5, NZDCAD: 5, NZDCHF: 5, CADCHF: 5,
-    // JPY pairs — 3 decimals
-    USDJPY: 3, EURJPY: 3, GBPJPY: 3, AUDJPY: 3, NZDJPY: 3, CADJPY: 3, CHFJPY: 3,
-    // Metals — varies
-    XAUUSD: 2, XAGUSD: 3,
-    // Crypto — varies
-    BTCUSD: 2, ETHUSD: 2,
-    // Volatility indices
-    // [FIX-R50-PRECISION] R_50 uses 4 decimals (was 2) — see file header.
-    R_10: 2, R_25: 2, R_50: 4, R_75: 2, R_100: 2,
-    '1HZ10V': 2, '1HZ25V': 2, '1HZ50V': 2, '1HZ75V': 2, '1HZ100V': 2,
-    '1HZ150V': 2, '1HZ250V': 2,
-    // Jump / step indices — 2 decimals
-    JD10: 2, JD25: 2, JD50: 2, JD75: 2, JD100: 2,
-    STPRNG: 2, 'STPRNG100': 2,
-  };
-  return map[clean] != null ? map[clean] : 2;
+  const value = DIGIT_PRECISION_MAP[clean];
+  return value != null ? value : 2;
 }
 
 // ============================================================
