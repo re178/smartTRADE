@@ -1,45 +1,27 @@
 // core/bots/registry.js
-// 22 bots. Multi-signal, adaptive, risk-enforced.
+// 9 Adaptive Over/Under bots (RTS specification).
 //
-// [FIX-BINARY-IMPROVED-MATH] Five synthetic_binary CALL/PUT bots use the
-//   analyzer's corrected measurements.
+// Design intent:
+//   OBSERVE → IDENTIFY → ESTABLISH CONDITIONS → EXECUTE → REASSESS → ADAPT
 //
-// [FIX-BINARY-LOSS-STOP] Binary bots stop from botStopLoss (money), not
-//   from consecutive-loss count.
+// Each bot is independent. Over 0-4 and Under 5-8. Each bot learns its
+// own entry threshold from live tick behaviour during a 1-minute observation
+// window, trades for 1 minute, then re-observes. Recovery is bot-local:
+// on loss, entries pause, and re-entry requires a STRICTER threshold than
+// the base rule (1.5×). No stake escalation is ever applied here — that
+// would be handled at the runner level if enabled, and is disabled by
+// default for these bots.
 //
-// [FIX-SHADOW-REINTRODUCE] Binary bots default to shadow OFF. User can
-//   enable gated (shadowWinsRequired > 0) or observational
-//   (shadowObservational: true).
+// Adaptive OFF: the bot uses adaptiveDefaultStreakThreshold as a fixed
+// rule and skips the observation phase entirely — trading begins on the
+// first cycle. Adaptive ON: full cycle.
 //
-// [FIX-SIMPLE-TOGGLE] Direction control via a single checkbox per bot:
-//   rise_fall_momentum  → reverseSignal : false = with bias, true = against
-//   rise_fall_streak    → reverseSignal : false = fade,      true = with
-//   rise_fall_breakout  → reverseSignal : false = with,      true = against
-//   vol_high_low        → reverseSignal : false = with bias, true = against
-//   vol_scalper         → reverseSignal : false = use mode,  true = flip mode
-//   matches_differs     → forceMatch    : false = auto,      true = MATCH only
-//   Unchecked = today's behaviour. Check to reverse / force. flipEnabled
-//   still applies on top. Effective direction visible in reasons[].
-//
-// [FIX-ACCU-REGIME-TOGGLE] accumulator_scalper gains a checkRegime
-//   checkbox (default true). When true, the M5 regime gate runs as
-//   before. When false, the M5 regime gate is skipped — the 20-tick
-//   range filter still runs.
-//
-// [FEATURE-RECOVERY] Threshold Switch Recovery added as a first-class
-//   subsystem, applied via RECOVERY_DEFAULTS to every synthetic_digit
-//   and synthetic_binary bot. Off by default. When on:
-//     • After N consecutive losses (recoveryLossesThreshold), the bot
-//       switches to a recovery barrier + side + stake for a fixed
-//       number of trades (recoveryTrades), then resets to base.
-//     • threshold_switch_recovery is the reference implementation.
-//       Its evaluate() reads ctx.recovery (populated by runner.js).
-//     • For other synthetic bots, only the STAKE override applies
-//       (their evaluate() does not read recovery side/barrier).
-//
-// [FEATURE-THRESHOLD-SWITCH-BOT] threshold_switch_recovery — direct port
-//   of the RTS DBot: fixed-barrier OVER/UNDER with one-shot recovery
-//   flip after 2 losses. Ticks=1, TP=$5, SL=$5 by default.
+// Persistence note: all bots share the same helper functions as the
+// previous registry — only the BOTS map changed. The 22 old bots are
+// gone; if any of them are wanted back, recover the entry from version
+// control. RISK_DEFAULTS / COMPOUND_DEFAULTS / RECOVERY_DEFAULTS are
+// unchanged. Adaptive bots explicitly set stopAfterLosses=0 to disable
+// runner-level loss-count auto-stop (they manage their own recovery).
 
 'use strict';
 
@@ -121,7 +103,6 @@ function consensusAgrees(consensus, direction) {
   return c.action === 'SIGNAL' && c.direction === direction;
 }
 
-// Helper: apply the reverseSignal checkbox + flipEnabled on top of a base direction.
 function resolveFinalDirection(baseDir, config, stats, notes) {
   let dir = baseDir;
   if (config && config.reverseSignal === true) {
@@ -293,978 +274,415 @@ function enterAccumulator(growthRate, config, reason) {
 }
 
 // ════════════════════════════════════════════════════════════════
-// BOTS
+// ADAPTIVE OVER/UNDER — shared helpers
 // ════════════════════════════════════════════════════════════════
-const BOTS = {
 
-  // ── FX Multiplier (7) — UNCHANGED ──
-  trend_rider: {
-    id: 'trend_rider', name: 'Trend Rider',
-    description: 'FX Multiplier. Tight Stop, Wide Target. Requires strategy consensus.',
-    assetClass: 'fx', contractClass: 'multiplier',
-    baseRate: 0.20,
-    defaultConfig: {
-      symbol: 'EURUSD', timeframe: 'M5', stake: 10, multiplier: 200,
-      durationSec: 1800, minConfidence: 70, stopAfterLosses: 3,
-      minRiskReward: 2.0, requireConsensus: true,
-      knockoutLevel: null, takeProfitLevel: null,
-    },
-    evaluate(ctx) {
-      const { state, prediction, consensus, config } = ctx;
-      if (!state || !prediction) return wait('No state');
-      if (prediction.direction === 'NEUTRAL') return wait('Neutral direction');
-      if (prediction.calibratedConfidence < config.minConfidence) {
-        return wait(`Conf ${prediction.calibratedConfidence} < ${config.minConfidence}`);
+/**
+ * Digits that LOSE for this (side, barrier) combination.
+ *   OVER N   wins on N+1..9  →  loses on 0..N
+ *   UNDER N  wins on 0..N-1  →  loses on N..9
+ */
+function getLosingDigits(side, barrier) {
+  const b = Number(barrier);
+  const out = [];
+  if (side === 'OVER') {
+    for (let d = 0; d <= b; d++) out.push(d);
+  } else {
+    for (let d = b; d <= 9; d++) out.push(d);
+  }
+  return out;
+}
+
+/**
+ * Length of the current consecutive run of losing digits at the tail of
+ * recentDigits. Returns 0 if the newest digit is a winning digit.
+ */
+function currentLosingStreak(recentDigits, side, barrier) {
+  if (!recentDigits || recentDigits.length === 0) return 0;
+  const losingSet = new Set(getLosingDigits(side, barrier));
+  let streak = 0;
+  for (let i = recentDigits.length - 1; i >= 0; i--) {
+    const d = Number(recentDigits[i]);
+    if (!Number.isFinite(d)) break;
+    if (losingSet.has(d)) streak++;
+    else break;
+  }
+  return streak;
+}
+
+/**
+ * Derive an entry threshold from observed digits.
+ * Rule: threshold = ceil(mean losing-run-length), clamped to [2, 8].
+ * Falls back to safe defaults if observation was too thin.
+ */
+function deriveRuleFromObservation(observationDigits, side, barrier) {
+  const minSamples = 10;
+
+  if (!Array.isArray(observationDigits) || observationDigits.length < minSamples) {
+    return {
+      streakThreshold: 3,
+      source: 'default_insufficient',
+      sampleSize: observationDigits ? observationDigits.length : 0,
+    };
+  }
+
+  const losingSet = new Set(getLosingDigits(side, barrier));
+
+  // Find all COMPLETE runs of losing digits in the observation.
+  const runs = [];
+  let current = 0;
+  for (const d of observationDigits) {
+    if (losingSet.has(d)) {
+      current++;
+    } else {
+      if (current > 0) runs.push(current);
+      current = 0;
+    }
+  }
+  // Intentionally do NOT push the in-progress tail run — it might not
+  // have ended yet, which would bias the average downward.
+
+  if (runs.length === 0) {
+    // Losing digits were so rare that they never formed a complete run.
+    // When they DO occur, even 2-in-a-row is a strong signal.
+    return {
+      streakThreshold: 2,
+      source: 'default_rare',
+      sampleSize: observationDigits.length,
+      runCount: 0,
+    };
+  }
+
+  const mean = runs.reduce((a, b) => a + b, 0) / runs.length;
+  const sorted = runs.slice().sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)];
+  const p75 = sorted[Math.floor(sorted.length * 0.75)] || sorted[sorted.length - 1];
+
+  const threshold = Math.max(2, Math.min(8, Math.ceil(mean)));
+
+  return {
+    streakThreshold: threshold,
+    meanRunLength: Number(mean.toFixed(2)),
+    medianRunLength: median,
+    p75RunLength: p75,
+    runCount: runs.length,
+    sampleSize: observationDigits.length,
+    source: 'adaptive',
+  };
+}
+
+/**
+ * Lazy-initialize per-instance adaptive state. Every bot instance
+ * (Over 0, Under 8, etc.) gets its own adaptiveState object — they do
+ * NOT share anything through this path.
+ */
+function ensureAdaptiveState(ctx) {
+  const a = ctx.adaptiveState;
+  if (!a._initialized) {
+    a._initialized = true;
+    a.phase = 'observing';
+    a.phaseStartedAt = Date.now();
+    a.observationDigits = [];
+    a.lastSeenSampleSize = Number(ctx.digitView?.sampleSize) || 0;
+    a.lastSeenTickAt = Number(ctx.digitView?.lastTickAt) || 0;
+    a.derivedRule = null;
+    a.observedWins = 0;
+    a.observedLosses = 0;
+    a.observedClosedTrades = Number(ctx.stats?.closedTrades) || 0;
+    a.consecutiveLosses = 0;
+    a.inRecovery = false;
+    a.recoveryStartedAt = null;
+    a.postLossCooldownUntil = 0;
+    a.postEntryCooldownUntil = 0;
+    a._wasAdaptive = false;
+  }
+  return a;
+}
+
+/**
+ * Accumulate new digits into the observation buffer.
+ * Uses lastTickAt as the primary "new tick" signal so this still works
+ * after the analyzer's sampleSize caps at MAX_HISTORY (1000).
+ */
+function accumulateObservation(adaptive, dv) {
+  const currentSampleSize = Number(dv.sampleSize) || 0;
+  const currentLastTickAt = Number(dv.lastTickAt) || 0;
+
+  if (!adaptive.lastSeenTickAt) {
+    adaptive.lastSeenTickAt = currentLastTickAt;
+    adaptive.lastSeenSampleSize = currentSampleSize;
+    return;
+  }
+
+  if (currentLastTickAt <= adaptive.lastSeenTickAt) return;
+
+  const recent = dv.recentDigits || [];
+  if (recent.length === 0) return;
+
+  const delta = Math.max(1, currentSampleSize - adaptive.lastSeenSampleSize);
+  const newDigits = (currentSampleSize > adaptive.lastSeenSampleSize && delta <= recent.length)
+    ? recent.slice(-delta)
+    : [recent[recent.length - 1]];
+
+  for (const d of newDigits) adaptive.observationDigits.push(d);
+  if (adaptive.observationDigits.length > 500) {
+    adaptive.observationDigits = adaptive.observationDigits.slice(-500);
+  }
+
+  adaptive.lastSeenSampleSize = currentSampleSize;
+  adaptive.lastSeenTickAt = currentLastTickAt;
+}
+
+/**
+ * Read runner-level stats to detect wins/losses that happened since the
+ * last evaluate() call. Updates recovery state accordingly.
+ */
+function updateAdaptiveRecovery(adaptive, stats, config) {
+  const wins = Number(stats.wins) || 0;
+  const losses = Number(stats.losses) || 0;
+  const closed = Number(stats.closedTrades) || 0;
+
+  if (closed > adaptive.observedClosedTrades) {
+    const deltaWins = wins - adaptive.observedWins;
+    const deltaLosses = losses - adaptive.observedLosses;
+
+    if (deltaLosses > 0) {
+      adaptive.consecutiveLosses += deltaLosses;
+      adaptive.inRecovery = true;
+      adaptive.recoveryStartedAt = Date.now();
+      const cooldownMs = Number(config.adaptiveRecoveryCooldownMs) || 30000;
+      adaptive.postLossCooldownUntil = Date.now() + cooldownMs;
+    }
+    if (deltaWins > 0) {
+      adaptive.consecutiveLosses = 0;
+      adaptive.inRecovery = false;
+    }
+
+    adaptive.observedWins = wins;
+    adaptive.observedLosses = losses;
+    adaptive.observedClosedTrades = closed;
+  }
+}
+
+/**
+ * Core evaluate implementation shared by all 9 adaptive bots.
+ */
+function evaluateAdaptiveBot(ctx, side, barrier) {
+  const dv = sanitizeDigitView(ctx.digitView);
+  if (!dv) return wait('Corrupt or missing digit data');
+
+  const config = ctx.config;
+  const stats = ctx.stats;
+  const adaptive = ensureAdaptiveState(ctx);
+
+  // 1. Trade-close detection → recovery state update
+  updateAdaptiveRecovery(adaptive, stats, config);
+
+  const now = Date.now();
+  const adaptiveOn = config.adaptiveEnabled === true;
+  const phaseDuration = Number(config.adaptivePhaseDurationMs) || 60000;
+
+  // 2. Adaptive phase management (only when adaptive is ON)
+  if (adaptiveOn) {
+    if (!adaptive._wasAdaptive) {
+      // Fresh entry into adaptive mode (initial start or mid-session toggle)
+      adaptive._wasAdaptive = true;
+      adaptive.phase = 'observing';
+      adaptive.phaseStartedAt = now;
+      adaptive.observationDigits = [];
+      adaptive.lastSeenSampleSize = Number(dv.sampleSize) || 0;
+      adaptive.lastSeenTickAt = Number(dv.lastTickAt) || 0;
+      adaptive.derivedRule = null;
+    }
+
+    const phaseElapsed = now - adaptive.phaseStartedAt;
+
+    if (adaptive.phase === 'observing') {
+      accumulateObservation(adaptive, dv);
+
+      if (phaseElapsed >= phaseDuration) {
+        adaptive.derivedRule = deriveRuleFromObservation(adaptive.observationDigits, side, barrier);
+        adaptive.phase = 'trading';
+        adaptive.phaseStartedAt = now;
+        return wait(
+          `${side} ${barrier}: observation complete (${adaptive.observationDigits.length} ticks, ` +
+          `threshold=${adaptive.derivedRule.streakThreshold}, source=${adaptive.derivedRule.source}) → TRADING`
+        );
       }
-      if (config.requireConsensus && !consensusAgrees(consensus, prediction.direction)) {
-        return wait('Strategy consensus does not agree');
-      }
-      const atr = state.volatility && state.volatility.atr;
-      if (!atr || atr <= 0) return wait('No ATR');
-      const dir = prediction.direction;
-      const entry = state.price.current;
-      const pip = getPipSize(config.symbol);
-      const koDist = Math.max(atr * 1.0, pip * 5);
-      const tpDist = Math.max(atr * 4.0, pip * 15);
-      const ko = dir === 'BUY' ? entry - koDist : entry + koDist;
-      const tp = dir === 'BUY' ? entry + tpDist : entry - tpDist;
-      return enterMultiplier(dir, config,
-        { knockoutLevel: ko, takeProfitLevel: tp },
-        [`Pattern ${prediction.pattern.bias} (${prediction.pattern.confidence}%)`]);
-    },
-  },
+      return wait(
+        `${side} ${barrier}: observing ${Math.floor(phaseElapsed / 1000)}s/` +
+        `${Math.floor(phaseDuration / 1000)}s (${adaptive.observationDigits.length} ticks)`
+      );
+    }
 
-  range_scalper: {
-    id: 'range_scalper', name: 'Range Scalper',
-    description: 'FX Multiplier. S/R bounce in RANGING. Requires strategy consensus.',
-    assetClass: 'fx', contractClass: 'multiplier',
-    baseRate: 0.21,
+    if (adaptive.phase === 'trading' && phaseElapsed >= phaseDuration) {
+      adaptive.phase = 'observing';
+      adaptive.phaseStartedAt = now;
+      adaptive.observationDigits = [];
+      adaptive.lastSeenSampleSize = Number(dv.sampleSize) || 0;
+      adaptive.lastSeenTickAt = Number(dv.lastTickAt) || 0;
+      return wait(`${side} ${barrier}: reassess — new observation phase started`);
+    }
+  } else {
+    // Adaptive OFF → fixed rule, no observation phase
+    adaptive._wasAdaptive = false;
+    if (!adaptive.derivedRule || adaptive.derivedRule.source !== 'fixed') {
+      adaptive.derivedRule = {
+        streakThreshold: Math.max(2, Math.min(8, Number(config.adaptiveDefaultStreakThreshold) || 3)),
+        source: 'fixed',
+      };
+    }
+  }
+
+  // 3. Common trading path — cooldowns, loss cap, entry condition
+  if (now < adaptive.postLossCooldownUntil) {
+    const remaining = Math.ceil((adaptive.postLossCooldownUntil - now) / 1000);
+    return wait(`${side} ${barrier}: recovery cooldown ${remaining}s`);
+  }
+  if (now < adaptive.postEntryCooldownUntil) {
+    const remaining = Math.ceil((adaptive.postEntryCooldownUntil - now) / 1000);
+    return wait(`${side} ${barrier}: entry cooldown ${remaining}s`);
+  }
+
+  const maxLosses = Number(config.adaptiveMaxConsecutiveLosses) || 5;
+  if (adaptive.consecutiveLosses >= maxLosses) {
+    return wait(
+      `${side} ${barrier}: suspended — ${adaptive.consecutiveLosses} consecutive losses ` +
+      `(max ${maxLosses}). Manual reset required.`
+    );
+  }
+
+  const currentStreak = currentLosingStreak(dv.recentDigits, side, barrier);
+  const baseThreshold = adaptive.derivedRule.streakThreshold;
+  const requiredThreshold = adaptive.inRecovery
+    ? Math.ceil(baseThreshold * 1.5)
+    : baseThreshold;
+
+  if (currentStreak < requiredThreshold) {
+    const recoveryTag = adaptive.inRecovery ? ` (RECOVERY, stricter)` : '';
+    return wait(
+      `${side} ${barrier}: losing streak ${currentStreak}/${requiredThreshold}${recoveryTag}`
+    );
+  }
+
+  // 4. ENTER
+  const contractType = side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+  const recoveryTag = adaptive.inRecovery ? ', RECOVERY' : '';
+  const reason =
+    `${side} ${barrier}: ${currentStreak}-tick persistence ` +
+    `(threshold=${requiredThreshold}, source=${adaptive.derivedRule.source}${recoveryTag})`;
+
+  // Guard against rapid-fire re-entry within the same cycle window.
+  adaptive.postEntryCooldownUntil = now + 5000;
+
+  return enterDigitBarrier(contractType, barrier, config, reason);
+}
+
+// ════════════════════════════════════════════════════════════════
+// BOTS — 9 adaptive Over/Under bots
+// ════════════════════════════════════════════════════════════════
+
+/**
+ * Factory for one adaptive Over/Under bot. Each bot's evaluate() closes
+ * over `side` and `barrier`, and uses only the caller's own per-instance
+ * adaptiveState. No shared state across bots.
+ */
+function makeAdaptiveBot(id, name, side, barrier, description) {
+  const theoreticalWinRate = side === 'OVER'
+    ? (10 - barrier - 1) / 10    // digits N+1..9
+    : barrier / 10;              // digits 0..N-1
+  return {
+    id,
+    name,
+    description,
+    assetClass: 'synthetic_digit',
+    contractClass: 'digit',
+    baseRate: theoreticalWinRate,
     defaultConfig: {
-      symbol: 'EURUSD', timeframe: 'M5', stake: 5, multiplier: 200,
-      durationSec: 900, minRiskReward: 2.0, requireConsensus: true,
-      knockoutLevel: null, takeProfitLevel: null,
-    },
-    evaluate(ctx) {
-      const { state, config, consensus } = ctx;
-      if (!state) return wait('No state');
-      if (state.regime && state.regime.code !== 'RANGING') return wait('Not RANGING');
-      const atS = state.structure && state.structure.isAtSupport;
-      const atR = state.structure && state.structure.isAtResistance;
-      if (!atS && !atR) return wait('Not at S/R');
-      const dir = atS ? 'BUY' : 'SELL';
-      if (config.requireConsensus && !consensusAgrees(consensus, dir)) {
-        return wait('Strategy consensus does not agree');
-      }
-      const atr = state.volatility.atr;
-      const entry = state.price.current;
-      const pip = getPipSize(config.symbol);
-      const koDist = Math.max(atr * 0.8, pip * 5);
-      const tpDist = Math.max(atr * 3.0, pip * 10);
-      const ko = dir === 'BUY' ? entry - koDist : entry + koDist;
-      const tp = dir === 'BUY' ? entry + tpDist : entry - tpDist;
-      return enterMultiplier(dir, config,
-        { knockoutLevel: ko, takeProfitLevel: tp },
-        [atS ? 'At support' : 'At resistance']);
-    },
-  },
+      // ── Core trade ──
+      symbol: '1HZ100V',
+      stake: 1,
+      durationTicks: 1,
 
-  breakout_hunter: {
-    id: 'breakout_hunter', name: 'Breakout Hunter',
-    description: 'FX Multiplier. 20-candle breakout. Requires consensus.',
-    assetClass: 'fx', contractClass: 'multiplier',
-    baseRate: 0.18,
-    defaultConfig: {
-      symbol: 'EURUSD', timeframe: 'M5', stake: 10, multiplier: 200,
-      durationSec: 1800, minAtrRatio: 1.2,
-      minRiskReward: 2.0, requireConsensus: true,
-      knockoutLevel: null, takeProfitLevel: null,
-    },
-    evaluate(ctx) {
-      const { prediction, state, config, consensus } = ctx;
-      if (!prediction || !state) return wait('No prediction');
-      const patterns = (prediction.pattern && prediction.pattern.patterns) || [];
-      const isUp = patterns.indexOf('breakout_up') >= 0;
-      const isDown = patterns.indexOf('breakout_down') >= 0;
-      if (!isUp && !isDown) return wait('No breakout detected');
-      if (state.volatility.ratio < config.minAtrRatio) return wait('ATR too low');
-      const dir = isUp ? 'BUY' : 'SELL';
-      if (config.requireConsensus && !consensusAgrees(consensus, dir)) {
-        return wait('Strategy consensus does not agree');
-      }
-      const atr = state.volatility.atr;
-      const entry = state.price.current;
-      const pip = getPipSize(config.symbol);
-      const koDist = Math.max(atr * 1.0, pip * 5);
-      const tpDist = Math.max(atr * 4.5, pip * 15);
-      const ko = dir === 'BUY' ? entry - koDist : entry + koDist;
-      const tp = dir === 'BUY' ? entry + tpDist : entry - tpDist;
-      return enterMultiplier(dir, config,
-        { knockoutLevel: ko, takeProfitLevel: tp },
-        [isUp ? 'Breakout up' : 'Breakout down']);
-    },
-  },
+      // ── Adaptive mode ──
+      // adaptiveEnabled: false → use fixed defaultStreakThreshold, no observation phase.
+      // adaptiveEnabled: true  → OBSERVE 1min → LEARN → TRADE 1min → REASSESS.
+      adaptiveEnabled: false,
+      adaptivePhaseDurationMs: 60000,        // 1 minute (was 5 in proposal; user-corrected)
+      adaptiveDefaultStreakThreshold: 3,     // fixed-mode fallback + safe initial threshold
+      adaptiveMaxConsecutiveLosses: 5,       // suspend after N consecutive losses
+      adaptiveRecoveryCooldownMs: 30000,     // pause after a loss before re-entry is allowed
 
-  momentum_burst: {
-    id: 'momentum_burst', name: 'Momentum Burst',
-    description: 'FX Multiplier. Velocity scalping. Requires consensus.',
-    assetClass: 'fx', contractClass: 'multiplier',
-    baseRate: 0.25,
-    defaultConfig: {
-      symbol: 'EURUSD', timeframe: 'M1', stake: 5, multiplier: 400,
-      durationSec: 300, velocityThreshold: 0.00005,
-      minRiskReward: 2.0, requireConsensus: true,
-      knockoutLevel: null, takeProfitLevel: null,
-    },
-    evaluate(ctx) {
-      const { state, config, consensus } = ctx;
-      if (!state) return wait('No state');
-      const v = (state.awareness && state.awareness.velocity) || 0;
-      const a = (state.awareness && state.awareness.acceleration) || 0;
-      if (Math.abs(v) < config.velocityThreshold) return wait('Velocity too low');
-      if (Math.sign(v) !== Math.sign(a) || Math.abs(a) < 0.000001) return wait('No acceleration');
-      const dir = v > 0 ? 'BUY' : 'SELL';
-      if (config.requireConsensus && !consensusAgrees(consensus, dir)) {
-        return wait('Strategy consensus does not agree');
-      }
-      const atr = state.volatility.atr;
-      const entry = state.price.current;
-      const pip = getPipSize(config.symbol);
-      const koDist = Math.max(atr * 0.8, pip * 4);
-      const tpDist = Math.max(atr * 3.0, pip * 12);
-      const ko = dir === 'BUY' ? entry - koDist : entry + koDist;
-      const tp = dir === 'BUY' ? entry + tpDist : entry - tpDist;
-      return enterMultiplier(dir, config,
-        { knockoutLevel: ko, takeProfitLevel: tp },
-        [`Velocity ${(v * 1e6).toFixed(1)}e-6`]);
-    },
-  },
+      // ── Override session-level auto-stops (this bot manages itself) ──
+      stopAfterLosses: 0,
 
-  pattern_reversal: {
-    id: 'pattern_reversal', name: 'Pattern Reversal',
-    description: 'FX Multiplier. Reversal at S/R. Requires consensus.',
-    assetClass: 'fx', contractClass: 'multiplier',
-    baseRate: 0.20,
-    defaultConfig: {
-      symbol: 'EURUSD', timeframe: 'M5', stake: 8, multiplier: 200,
-      durationSec: 1800, minRiskReward: 2.0, requireConsensus: true,
-      knockoutLevel: null, takeProfitLevel: null,
-    },
-    evaluate(ctx) {
-      const { prediction, state, config, consensus } = ctx;
-      if (!prediction || !state) return wait('No state');
-      const pats = (prediction.pattern && prediction.pattern.patterns) || [];
-      const bullReversals = ['hammer', 'bullish_engulfing', 'morning_star', 'dragonfly_doji'];
-      const bearReversals = ['shooting_star', 'bearish_engulfing', 'evening_star', 'gravestone_doji'];
-      const hasBull = bullReversals.some(p => pats.indexOf(p) >= 0);
-      const hasBear = bearReversals.some(p => pats.indexOf(p) >= 0);
-      if (!hasBull && !hasBear) return wait('No reversal pattern');
-      const atS = state.structure && state.structure.isAtSupport;
-      const atR = state.structure && state.structure.isAtResistance;
-      let dir = 'NEUTRAL';
-      if (hasBull && atS) dir = 'BUY';
-      else if (hasBear && atR) dir = 'SELL';
-      if (dir === 'NEUTRAL') return wait('Pattern/level mismatch');
-      if (config.requireConsensus && !consensusAgrees(consensus, dir)) {
-        return wait('Strategy consensus does not agree');
-      }
-      const atr = state.volatility.atr;
-      const entry = state.price.current;
-      const pip = getPipSize(config.symbol);
-      const koDist = Math.max(atr * 1.0, pip * 5);
-      const tpDist = Math.max(atr * 4.0, pip * 15);
-      const ko = dir === 'BUY' ? entry - koDist : entry + koDist;
-      const tp = dir === 'BUY' ? entry + tpDist : entry - tpDist;
-      return enterMultiplier(dir, config,
-        { knockoutLevel: ko, takeProfitLevel: tp },
-        [`Reversal: ${pats.join(', ')}`]);
-    },
-  },
-
-  pullback_trader: {
-    id: 'pullback_trader', name: 'Pullback Trader',
-    description: 'FX Multiplier. EMA20 pullback. Requires consensus.',
-    assetClass: 'fx', contractClass: 'multiplier',
-    baseRate: 0.20,
-    defaultConfig: {
-      symbol: 'EURUSD', timeframe: 'M5', stake: 10, multiplier: 200,
-      durationSec: 1800, minRiskReward: 2.0, requireConsensus: true,
-      knockoutLevel: null, takeProfitLevel: null,
-    },
-    evaluate(ctx) {
-      const { state, config, candles, consensus } = ctx;
-      if (!state) return wait('No state');
-      const regime = state.regime && state.regime.code;
-      if (['STRONG_TREND_BULL', 'STRONG_TREND_BEAR', 'WEAK_TREND'].indexOf(regime) < 0) return wait('No trend');
-      if (!candles || candles.length < 25) return wait('Not enough candles');
-      const closes = candles.map(c => c.close);
-      const emaArr = EMA(closes, 20);
-      const ema = emaArr[emaArr.length - 1];
-      const price = closes[closes.length - 1];
-      if (!Number.isFinite(ema)) return wait('No EMA');
-      const distPct = Math.abs(price - ema) / price;
-      if (distPct > 0.001) return wait('Waiting for pullback');
-      const dir = state.trend && state.trend.direction === 'bullish' ? 'BUY' : 'SELL';
-      if (config.requireConsensus && !consensusAgrees(consensus, dir)) {
-        return wait('Strategy consensus does not agree');
-      }
-      const atr = state.volatility.atr;
-      const pip = getPipSize(config.symbol);
-      const koDist = Math.max(atr * 1.0, pip * 5);
-      const tpDist = Math.max(atr * 4.0, pip * 15);
-      const ko = dir === 'BUY' ? ema - koDist : ema + koDist;
-      const tp = dir === 'BUY' ? price + tpDist : price - tpDist;
-      return enterMultiplier(dir, config,
-        { knockoutLevel: ko, takeProfitLevel: tp },
-        [`Pullback to EMA20`]);
-    },
-  },
-
-  squeeze_breaker: {
-    id: 'squeeze_breaker', name: 'Squeeze Breaker',
-    description: 'FX Multiplier. BB squeeze breakout. Requires consensus.',
-    assetClass: 'fx', contractClass: 'multiplier',
-    baseRate: 0.20,
-    defaultConfig: {
-      symbol: 'EURUSD', timeframe: 'M5', stake: 10, multiplier: 200,
-      durationSec: 1800, minRiskReward: 2.0, requireConsensus: true,
-      knockoutLevel: null, takeProfitLevel: null,
-    },
-    evaluate(ctx) {
-      const { state, config, candles, consensus } = ctx;
-      if (!state || !candles || candles.length < 25) return wait('Not enough data');
-      const closes = candles.map(c => c.close);
-      const bb = BollingerBands(closes, 20, 2);
-      if (!bb || !bb.bandwidth || bb.bandwidth.length < 20) return wait('No BB');
-      const bw = bb.bandwidth[bb.bandwidth.length - 1];
-      const avg = bb.bandwidth.slice(-20).reduce((a, b) => a + b, 0) / 20;
-      if (bw >= avg * 0.5) return wait('No squeeze');
-      const price = closes[closes.length - 1];
-      const upper = bb.upper[bb.upper.length - 1];
-      const lower = bb.lower[bb.lower.length - 1];
-      let dir = 'NEUTRAL';
-      if (price > upper) dir = 'BUY';
-      else if (price < lower) dir = 'SELL';
-      if (dir === 'NEUTRAL') return wait('No breakout');
-      if (config.requireConsensus && !consensusAgrees(consensus, dir)) {
-        return wait('Strategy consensus does not agree');
-      }
-      const atr = state.volatility.atr;
-      const pip = getPipSize(config.symbol);
-      const koDist = Math.max(atr * 1.0, pip * 5);
-      const tpDist = Math.max(atr * 4.0, pip * 15);
-      const ko = dir === 'BUY' ? price - koDist : price + koDist;
-      const tp = dir === 'BUY' ? price + tpDist : price - tpDist;
-      return enterMultiplier(dir, config,
-        { knockoutLevel: ko, takeProfitLevel: tp },
-        [`Squeeze breakout`]);
-    },
-  },
-
-  // ── Synthetic Digit (5) — UNCHANGED except matches_differs ──
-  even_odd_trader: {
-    id: 'even_odd_trader', name: 'Even/Odd Trader',
-    description: 'Synthetic digit. Fades extreme parity (|z| >= 2.0). Set mode="follow" to chase extremes instead. Flip NOT recommended (50/50).',
-    assetClass: 'synthetic_digit', contractClass: 'digit',
-    baseRate: 0.50,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5, minSamples: 100,
-      zThreshold: 2.0,
-      mode: 'fade',
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      if (dv.sampleSize < ctx.config.minSamples) return wait('Not enough samples');
-      const zs = dv.zStats;
-      if (!zs) return wait(`Not enough data for z-scores (${dv.sampleSize} ticks, need 30+)`);
-      const zThreshold = Number(ctx.config.zThreshold) || 2.0;
-      const mode = ctx.config.mode || 'fade';
-      const { config, stats } = ctx;
-      let normalDir = null, zUsed = 0;
-      if (zs.evenZ >= zThreshold) {
-        normalDir = mode === 'fade' ? 'DIGITODD' : 'DIGITEVEN';
-        zUsed = zs.evenZ;
-      } else if (zs.evenZ <= -zThreshold) {
-        normalDir = mode === 'fade' ? 'DIGITEVEN' : 'DIGITODD';
-        zUsed = -zs.evenZ;
-      }
-      if (!normalDir) return wait(`evenZ=${zs.evenZ.toFixed(2)} (need |z| >= ${zThreshold}, N=${zs.windowSize})`);
-      const flip = shouldFlip(config, stats);
-      const finalDir = flip ? (normalDir === 'DIGITEVEN' ? 'DIGITODD' : 'DIGITEVEN') : normalDir;
-      const reason = flip
-        ? `${normalDir} FLIPPED → ${finalDir} (z=${zUsed.toFixed(2)})`
-        : `${normalDir.replace('DIGIT','')} (${mode}) z=${zUsed.toFixed(2)} N=${zs.windowSize}`;
-      return enterDigit(finalDir, config, reason);
-    },
-  },
-
-  over_under_trader: {
-    id: 'over_under_trader', name: 'Over/Under Trader',
-    description: 'Synthetic digit. Fades z-extreme at OVER 6 / UNDER 3 (30% base WR, ~2.9x payout). Much lower variance than OVER 8 / UNDER 1.',
-    assetClass: 'synthetic_digit', contractClass: 'digit',
-    baseRate: 0.30,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5,
-      overThreshold: 6, underThreshold: 3,
-      minSamples: 100, zThreshold: 2.0,
-      flipEnabled: false, flipBelowPct: 30, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      if (dv.sampleSize < ctx.config.minSamples) return wait('Not enough samples');
-      const zs = dv.zStats;
-      if (!zs) return wait(`Not enough data for z-scores (${dv.sampleSize} ticks, need 30+)`);
-      const zThreshold = Number(ctx.config.zThreshold) || 2.0;
-      const overTh = Number(ctx.config.overThreshold) || 6;
-      const underTh = Number(ctx.config.underThreshold) || 3;
-      const overZ = zs.overZ[overTh];
-      const underZ = zs.underZ[underTh];
-      let normalDir = null, barrier = null, zUsed = 0;
-      if (overZ <= -zThreshold)       { normalDir = 'DIGITOVER';  barrier = overTh;  zUsed = overZ; }
-      else if (underZ <= -zThreshold) { normalDir = 'DIGITUNDER'; barrier = underTh; zUsed = underZ; }
-      if (!normalDir) return wait(`overZ[${overTh}]=${overZ.toFixed(2)} underZ[${underTh}]=${underZ.toFixed(2)} (need <= -${zThreshold}, N=${zs.windowSize})`);
-      const flip = shouldFlip(ctx.config, ctx.stats);
-      let finalDir = normalDir;
-      if (flip) {
-        finalDir = normalDir === 'DIGITOVER' ? 'DIGITUNDER' : 'DIGITOVER';
-        barrier = finalDir === 'DIGITOVER' ? overTh : underTh;
-      }
-      const reason = flip
-        ? `${normalDir} FLIPPED → ${finalDir} barrier=${barrier} (z=${zUsed.toFixed(2)})`
-        : `${normalDir} barrier=${barrier} z=${zUsed.toFixed(2)} N=${zs.windowSize}`;
-      return enterDigitBarrier(finalDir, barrier, ctx.config, reason);
-    },
-  },
-
-  // matches_differs_trader — added forceMatch checkbox
-  matches_differs_trader: {
-    id: 'matches_differs_trader', name: 'Matches/Differs Trader',
-    description: 'Synthetic digit. Unchecked forceMatch: uses mode (diff_hot → DIGITDIFF on hot; match_cold → DIGITMATCH on cold). Checked forceMatch: always DIGITMATCH (requires cold target). Flip is MATHEMATICALLY VALID.',
-    assetClass: 'synthetic_digit', contractClass: 'digit',
-    baseRate: 0.10,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5, targetDigit: 5,
-      minSamples: 150, zThreshold: 2.0,
-      mode: 'diff_hot',
-      forceMatch: false,
-      flipEnabled: true, flipBelowPct: 80, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      if (dv.sampleSize < ctx.config.minSamples) return wait('Not enough samples');
-      const zs = dv.zStats;
-      if (!zs) return wait(`Not enough data for z-scores (${dv.sampleSize} ticks, need 30+)`);
-      const zThreshold = Number(ctx.config.zThreshold) || 2.0;
-      const target = Number(ctx.config.targetDigit) || 5;
-      const mode = ctx.config.mode || 'diff_hot';
-      const forceMatch = ctx.config.forceMatch === true;
-      const targetZ = zs.digitZ[target];
-
-      let normalDir, reason;
-
-      if (forceMatch) {
-        if (targetZ > -zThreshold) {
-          return wait(`digit ${target} z=${targetZ.toFixed(2)} (forceMatch; need <= -${zThreshold}, N=${zs.windowSize})`);
-        }
-        normalDir = 'DIGITMATCH';
-        reason = `digit ${target} COLD z=${targetZ.toFixed(2)} → DIGITMATCH [FORCED]`;
-      } else if (mode === 'diff_hot') {
-        if (targetZ < zThreshold) return wait(`digit ${target} z=${targetZ.toFixed(2)} (need >= +${zThreshold} for DIFF_HOT, N=${zs.windowSize})`);
-        normalDir = 'DIGITDIFF';
-        reason = `digit ${target} HOT z=${targetZ.toFixed(2)} → DIGITDIFF`;
-      } else {
-        if (targetZ > -zThreshold) return wait(`digit ${target} z=${targetZ.toFixed(2)} (need <= -${zThreshold} for MATCH_COLD, N=${zs.windowSize})`);
-        normalDir = 'DIGITMATCH';
-        reason = `digit ${target} COLD z=${targetZ.toFixed(2)} → DIGITMATCH`;
-      }
-
-      const flip = shouldFlip(ctx.config, ctx.stats);
-      const finalDir = flip ? (normalDir === 'DIGITMATCH' ? 'DIGITDIFF' : 'DIGITMATCH') : normalDir;
-      if (flip) reason += ` [FLIP→${finalDir}]`;
-      return enterDigitBarrier(finalDir, target, ctx.config, reason);
-    },
-  },
-
-  digit_streak_fade: {
-    id: 'digit_streak_fade', name: 'Digit Streak Fade',
-    description: 'Synthetic digit. Fades even/odd streaks (6+) or beyond the statistical expected max. Flip NOT recommended (symmetric).',
-    assetClass: 'synthetic_digit', contractClass: 'digit',
-    baseRate: 0.50,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5,
-      minStreak: 6, streakExtra: 0,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      const zs = dv.zStats;
-      const evenStreak = dv.evenStreak || 0;
-      const oddStreak = dv.oddStreak || 0;
-      let required = Number(ctx.config.minStreak) || 6;
-      let expectedMax = null;
-      if (zs && Number.isFinite(zs.expectedMaxStreak)) {
-        expectedMax = zs.expectedMaxStreak;
-        required = Math.ceil(expectedMax) + (Number(ctx.config.streakExtra) || 0);
-      }
-      let normalDir = null;
-      if (evenStreak >= required) normalDir = 'DIGITODD';
-      else if (oddStreak >= required) normalDir = 'DIGITEVEN';
-      if (!normalDir) return wait(`Streak: even=${evenStreak} odd=${oddStreak} (need ${required}${expectedMax != null ? `, expectedMax=${expectedMax.toFixed(1)}` : ''})`);
-      const flip = shouldFlip(ctx.config, ctx.stats);
-      const finalDir = flip ? (normalDir === 'DIGITEVEN' ? 'DIGITODD' : 'DIGITEVEN') : normalDir;
-      const reason = flip
-        ? `${normalDir} fade FLIPPED → ${finalDir}`
-        : `${Math.max(evenStreak, oddStreak)}-streak — fade to ${finalDir.replace('DIGIT','')}`;
-      return enterDigit(finalDir, ctx.config, reason);
-    },
-  },
-
-  digit_hot_cold: {
-    id: 'digit_hot_cold', name: 'Digit Hot/Cold',
-    description: 'Synthetic digit. Fades z-extreme at OVER 6 / UNDER 3 with a tight z gate (2.2). Fewer fires, higher per-fire confidence.',
-    assetClass: 'synthetic_digit', contractClass: 'digit',
-    baseRate: 0.30,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5,
-      overThreshold: 6, underThreshold: 3,
-      minSamples: 150, zThreshold: 2.2,
-      flipEnabled: false, flipBelowPct: 30, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      if (dv.sampleSize < ctx.config.minSamples) return wait('Not enough samples');
-      const zs = dv.zStats;
-      if (!zs) return wait(`Not enough data for z-scores (${dv.sampleSize} ticks, need 30+)`);
-      const zThreshold = Number(ctx.config.zThreshold) || 2.2;
-      const overTh = Number(ctx.config.overThreshold) || 6;
-      const underTh = Number(ctx.config.underThreshold) || 3;
-      const overZ = zs.overZ[overTh];
-      const underZ = zs.underZ[underTh];
-      let normalDir = null, barrier = null, zUsed = 0;
-      if (overZ <= -zThreshold)       { normalDir = 'DIGITOVER';  barrier = overTh;  zUsed = overZ; }
-      else if (underZ <= -zThreshold) { normalDir = 'DIGITUNDER'; barrier = underTh; zUsed = underZ; }
-      if (!normalDir) return wait(`over${overTh}Z=${overZ.toFixed(2)} under${underTh}Z=${underZ.toFixed(2)} (need <= -${zThreshold}, N=${zs.windowSize})`);
-      const flip = shouldFlip(ctx.config, ctx.stats);
-      let finalDir = normalDir;
-      if (flip) {
-        finalDir = normalDir === 'DIGITOVER' ? 'DIGITUNDER' : 'DIGITOVER';
-        barrier = finalDir === 'DIGITOVER' ? overTh : underTh;
-      }
-      const reason = flip
-        ? `${normalDir} FLIPPED → ${finalDir} barrier=${barrier} (z=${zUsed.toFixed(2)})`
-        : `${normalDir} barrier=${barrier} z=${zUsed.toFixed(2)} N=${zs.windowSize}`;
-      return enterDigitBarrier(finalDir, barrier, ctx.config, reason);
-    },
-  },
-
-  // ── Synthetic Binary (5) — reverseSignal checkbox added to all 5 ──
-
-  rise_fall_momentum: {
-    id: 'rise_fall_momentum', name: 'Rise/Fall Momentum',
-    description: 'Synthetic CALL/PUT. Unchecked reverseSignal: bet WITH bias (continue). Checked: bet AGAINST bias (reverse).',
-    assetClass: 'synthetic_binary', contractClass: 'binary',
-    baseRate: 0.50,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5,
-      minBias: 0.62,
-      minSamples: 100,
-      weakeningThreshold: 0.5,
-      reverseSignal: false,
+      // ── Neutralise subsystems that don't apply to adaptive bots ──
+      flipEnabled: false,
       shadowWinsRequired: 0,
       shadowObservational: false,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      if (dv.sampleSize < ctx.config.minSamples) return wait('Not enough samples');
-      const { config, stats } = ctx;
-
-      const risePct = dv.risePct / 100;
-      const fallPct = dv.fallPct / 100;
-
-      let signalDir = null, biasUsed = 0;
-      if (risePct >= config.minBias) { signalDir = 'CALL'; biasUsed = risePct; }
-      else if (fallPct >= config.minBias) { signalDir = 'PUT'; biasUsed = fallPct; }
-      if (!signalDir) {
-        return wait(`Rise ${(risePct * 100).toFixed(1)}% / Fall ${(fallPct * 100).toFixed(1)}% (Need >=${(config.minBias * 100).toFixed(0)}%)`);
-      }
-
-      const mv = dv.movement;
-      if (!mv) return wait('No movement data');
-
-      const expectedDirection = signalDir === 'CALL' ? 'up' : 'down';
-      const latestAgrees = (expectedDirection === 'up' && mv.lastMove > 0) ||
-                           (expectedDirection === 'down' && mv.lastMove < 0);
-
-      const wThresh = Number(config.weakeningThreshold) || 0.5;
-      if (mv.sameDir && mv.prevAbs > 0 && mv.lastAbs < mv.prevAbs * wThresh) {
-        return wait(`Momentum weakening (last=${mv.lastAbs.toFixed(5)} < ${mv.prevAbs.toFixed(5)}×${wThresh})`);
-      }
-      if (!latestAgrees && mv.prevAbs > 0 && mv.lastAbs > mv.prevAbs * 1.5) {
-        return wait('Recent adverse move exceeds prior (momentum reversed)');
-      }
-
-      const notes = [];
-      const finalDir = resolveFinalDirection(signalDir, config, stats, notes);
-      const suffix = notes.length ? ` [${notes.join('] [')}]` : '';
-      const reason = `Bias ${(biasUsed * 100).toFixed(1)}% → ${signalDir}${suffix}`;
-      return enterBinary(finalDir, config, reason);
-    },
-  },
-
-  rise_fall_streak: {
-    id: 'rise_fall_streak', name: 'Rise/Fall Streak Fade',
-    description: 'Synthetic CALL/PUT. Unchecked reverseSignal: FADE weakening streak. Checked: bet WITH the weakening streak.',
-    assetClass: 'synthetic_binary', contractClass: 'binary',
-    baseRate: 0.50,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5,
-      minStreak: 7,
-      weakenRatio: 0.7,
-      reverseSignal: false,
-      shadowWinsRequired: 0,
-      shadowObservational: false,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      const { config, stats } = ctx;
-
-      const ds = dv.directionalStreak;
-      if (!ds || ds.length < config.minStreak) {
-        return wait(`Directional streak ${ds ? ds.length : 0}/${config.minStreak}`);
-      }
-      const mv = dv.movement;
-      if (!mv) return wait('No movement data');
-
-      const wRatio = Number(config.weakenRatio) || 0.7;
-      if (!mv.weakening || mv.prevAbs <= 0 || mv.lastAbs > mv.prevAbs * wRatio) {
-        return wait(`Streak not weakening (last=${mv.lastAbs.toFixed(5)} prev=${mv.prevAbs.toFixed(5)}, need < ${wRatio}×)`);
-      }
-
-      // Base signal = fade direction (original behavior)
-      const signalDir = ds.side === 'up' ? 'PUT' : 'CALL';
-
-      const notes = [];
-      const finalDir = resolveFinalDirection(signalDir, config, stats, notes);
-      const suffix = notes.length ? ` [${notes.join('] [')}]` : '';
-      const reason = `${ds.length}-tick ${ds.side}-streak weakening → fade ${signalDir}${suffix}`;
-      return enterBinary(finalDir, config, reason);
-    },
-  },
-
-  rise_fall_breakout: {
-    id: 'rise_fall_breakout', name: 'Rise/Fall Breakout',
-    description: 'Synthetic CALL/PUT. Unchecked reverseSignal: bet WITH breakout. Checked: bet AGAINST breakout.',
-    assetClass: 'synthetic_binary', contractClass: 'binary',
-    baseRate: 0.50,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5,
-      lookbackTicks: 10, minMovePct: 0.08,
-      minNetToRange: 0.4,
-      reverseSignal: false,
-      shadowWinsRequired: 0,
-      shadowObservational: false,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      const { config, stats } = ctx;
-
-      const prices = (dv.recentPrices || []).slice(-config.lookbackTicks);
-      if (prices.length < 5) return wait('Not enough prices');
-
-      const first = prices[0];
-      const last = prices[prices.length - 1];
-      const movePct = ((last - first) / first) * 100;
-      if (Math.abs(movePct) < config.minMovePct) {
-        return wait(`Move ${movePct.toFixed(3)}% too small (Need ${config.minMovePct.toFixed(3)}%)`);
-      }
-
-      const mv = dv.movement;
-      if (!mv) return wait('No movement data');
-
-      const minNR = Number(config.minNetToRange) || 0.4;
-      if (mv.netToRange < minNR) {
-        return wait(`Choppy: net/range ${mv.netToRange.toFixed(2)} < ${minNR}`);
-      }
-
-      // Signal = breakout direction
-      const signalDir = movePct > 0 ? 'CALL' : 'PUT';
-
-      if (signalDir === 'CALL' && !mv.latestExtendsUp) {
-        return wait('Breakout already reversing (latest price not extending up)');
-      }
-      if (signalDir === 'PUT' && !mv.latestExtendsDown) {
-        return wait('Breakdown already reversing (latest price not extending down)');
-      }
-
-      const notes = [];
-      const finalDir = resolveFinalDirection(signalDir, config, stats, notes);
-      const suffix = notes.length ? ` [${notes.join('] [')}]` : '';
-      const reason = `Breakout ${movePct.toFixed(3)}% → ${signalDir}${suffix}`;
-      return enterBinary(finalDir, config, reason);
-    },
-  },
-
-  vol_high_low: {
-    id: 'vol_high_low', name: 'Volatility High/Low',
-    description: 'Synthetic CALL/PUT on persistent directional pressure. Unchecked reverseSignal: bet WITH bias. Checked: bet AGAINST bias.',
-    assetClass: 'synthetic_binary', contractClass: 'binary',
-    baseRate: 0.50,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5,
-      barrierPips: 10,
-      upThreshold: 0.65,
-      downThreshold: 0.35,
-      minDirectionalSamples: 30,
-      reverseSignal: false,
-      shadowWinsRequired: 0,
-      shadowObservational: false,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      const { config, stats } = ctx;
-
-      const win = dv.windows;
-      if (!win || !win.short || !win.long) return wait('No window data');
-      const short = win.short;
-      const long  = win.long;
-      if (short.sampleSize < config.minDirectionalSamples) {
-        return wait(`Not enough short-window samples (${short.sampleSize})`);
-      }
-      if (long.sampleSize < config.minDirectionalSamples) {
-        return wait(`Not enough long-window samples (${long.sampleSize})`);
-      }
-
-      const upShort = short.risePct;
-      const upLong  = long.risePct;
-
-      let signalDir = null, biasUsed = 0;
-      if (upShort >= config.upThreshold * 100 && upLong > 50) {
-        signalDir = 'CALL'; biasUsed = upShort;
-      } else if (upShort <= config.downThreshold * 100 && upLong < 50) {
-        signalDir = 'PUT'; biasUsed = 100 - upShort;
-      }
-      if (!signalDir) {
-        return wait(`Short up=${upShort.toFixed(0)}% long up=${upLong.toFixed(0)}% (need consistent >=${(config.upThreshold * 100).toFixed(0)}% or <=${(config.downThreshold * 100).toFixed(0)}%)`);
-      }
-
-      const mv = dv.movement;
-      if (!mv) return wait('No movement data');
-
-      if (signalDir === 'CALL' && mv.lastMove <= 0) return wait('Latest move disagrees with CALL bias');
-      if (signalDir === 'PUT'  && mv.lastMove >= 0) return wait('Latest move disagrees with PUT bias');
-
-      if (mv.sameDir && mv.prevAbs > 0 && mv.lastAbs > mv.prevAbs * 3) {
-        return wait(`Outsized move (${mv.lastAbs.toFixed(5)} > 3× ${mv.prevAbs.toFixed(5)})`);
-      }
-
-      const notes = [];
-      const finalDir = resolveFinalDirection(signalDir, config, stats, notes);
-      const suffix = notes.length ? ` [${notes.join('] [')}]` : '';
-      const reason = `Persistent ${signalDir} (short ${upShort.toFixed(0)}% long ${upLong.toFixed(0)}%)${suffix}`;
-      return enterBinary(finalDir, config, reason);
-    },
-  },
-
-  vol_scalper: {
-    id: 'vol_scalper', name: 'Volatility Scalper',
-    description: 'Synthetic CALL/PUT. Unchecked reverseSignal: uses mode (fade or follow). Checked: flips mode (fade↔follow).',
-    assetClass: 'synthetic_binary', contractClass: 'binary',
-    baseRate: 0.50,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationTicks: 5,
-      minStreak: 7,
-      mode: 'fade',
-      trendConflictPct: 0.65,
-      weakeningRatio: 0.8,
-      expandingRatio: 1.1,
-      minSamples: 30,
-      reverseSignal: false,
-      shadowWinsRequired: 0,
-      shadowObservational: false,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const dv = sanitizeDigitView(ctx.digitView);
-      if (!dv) return wait('Corrupt or missing digit data');
-      if ((dv.sampleSize || 0) < ctx.config.minSamples) return wait('Not enough samples');
-      const { config, stats } = ctx;
-
-      const ds = dv.directionalStreak;
-      if (!ds || ds.length < config.minStreak) {
-        return wait(`Directional streak ${ds ? ds.length : 0}/${config.minStreak} ${ds ? ds.side : '-'}`);
-      }
-      const mv = dv.movement;
-      if (!mv) return wait('No movement data');
-
-      // Effective mode: base mode, flipped by reverseSignal
-      const baseMode = config.mode || 'fade';
-      const effectiveMode = (config.reverseSignal === true)
-        ? (baseMode === 'fade' ? 'follow' : 'fade')
-        : baseMode;
-
-      // Trend-conflict filter (uses effectiveMode's gate)
-      const shortWin = dv.windows && dv.windows.short;
-      let bias = 0.5;
-      if (shortWin) {
-        bias = ds.side === 'up' ? shortWin.risePct / 100 : shortWin.fallPct / 100;
-      }
-      if (effectiveMode === 'fade' && bias > config.trendConflictPct) {
-        return wait(`Trend conflict: ${ds.side}-bias ${(bias * 100).toFixed(0)}% > ${(config.trendConflictPct * 100).toFixed(0)}% — won't fade a strong trend`);
-      }
-      if (effectiveMode === 'follow' && bias < config.trendConflictPct) {
-        return wait(`Weak trend: ${ds.side}-bias ${(bias * 100).toFixed(0)}% < ${(config.trendConflictPct * 100).toFixed(0)}% — follow needs trend confirmation`);
-      }
-
-      // Mode-specific movement gate
-      if (effectiveMode === 'fade') {
-        const wRatio = Number(config.weakeningRatio) || 0.8;
-        if (!mv.weakening || mv.prevAbs <= 0 || mv.lastAbs > mv.prevAbs * wRatio) {
-          return wait(`Fade needs weakening (last=${mv.lastAbs.toFixed(5)} prev=${mv.prevAbs.toFixed(5)})`);
-        }
-      } else {
-        const eRatio = Number(config.expandingRatio) || 1.1;
-        if (!mv.expanding || mv.prevAbs <= 0 || mv.lastAbs < mv.prevAbs * eRatio) {
-          return wait(`Follow needs expanding (last=${mv.lastAbs.toFixed(5)} prev=${mv.prevAbs.toFixed(5)})`);
-        }
-      }
-
-      const streakDir = ds.side === 'up' ? 'CALL' : 'PUT';
-      const betDir = effectiveMode === 'fade'
-        ? (streakDir === 'CALL' ? 'PUT' : 'CALL')
-        : streakDir;
-
-      // Only flipEnabled remains (reverseSignal already baked into effectiveMode)
-      const flip = shouldFlip(config, stats);
-      const finalDir = flip ? (betDir === 'CALL' ? 'PUT' : 'CALL') : betDir;
-      const flipNote = flip ? ` [FLIP→${finalDir}]` : '';
-      const modeNote = config.reverseSignal === true ? ` [REV mode ${baseMode}→${effectiveMode}]` : '';
-      const reason = `${ds.length}-tick ${ds.side} ${effectiveMode} → ${finalDir} (bias ${(bias * 100).toFixed(0)}%)${modeNote}${flipNote}`;
-      return enterBinary(finalDir, config, reason);
-    },
-  },
-
-  // ── High-Payout (4) — UNCHANGED except accumulator (regime toggle) ──
-  touch_hunter: {
-    id: 'touch_hunter', name: 'Touch Hunter',
-    description: 'Touch/No Touch on far barriers after consolidation. High payout (200-350%) on far touches. Low win rate — designed for big wins.',
-    assetClass: 'synthetic_binary', contractClass: 'touch',
-    baseRate: 0.25,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, barrierAtr: 2.0, durationMinutes: 10,
-      touchDirection: 'TOUCH', requireConsensus: true, minSqueezeRatio: 0.8,
-      shadowWinsRequired: 0,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const { state, consensus, config } = ctx;
-      if (!state) return wait('No market state');
-      const regime = state.regime && state.regime.code;
-      const volRatio = state.volatility && state.volatility.ratio;
-      const isConsolidating = regime === 'RANGING' || (Number.isFinite(volRatio) && volRatio < config.minSqueezeRatio);
-      if (!isConsolidating) return wait(`Not consolidating: regime=${regime || '?'}, volRatio=${Number(volRatio).toFixed(2)} (need RANGING or volRatio < ${config.minSqueezeRatio})`);
-      const atr = state.volatility && state.volatility.atr;
-      if (!atr || atr <= 0) return wait('No ATR available');
-      let direction = null;
-      if (consensus && consensus.consensus && consensus.consensus.action === 'SIGNAL') direction = consensus.consensus.direction;
-      else if (config.requireConsensus) return wait('No consensus direction — need BUY or SELL bias');
-      else direction = (state.trend && state.trend.direction === 'bullish') ? 'BUY' : 'SELL';
-      const entry = state.price && state.price.current;
-      if (!entry || entry <= 0) return wait('No entry price');
-      const distance = atr * config.barrierAtr;
-      const precision = getBarrierPrecision(config.symbol);
-      const signedDistance = (direction === 'BUY' ? '+' : '-') + distance.toFixed(precision);
-      const payout = config.touchDirection === 'TOUCH' ? '200-350%' : '~40-80%';
-      const reason = `${config.touchDirection} ${direction} ${config.barrierAtr}ATR (barrier=${signedDistance}, payout≈${payout})`;
-      return enterTouch(config.touchDirection, signedDistance, config, reason);
-    },
-  },
-
-  vanilla_trend: {
-    id: 'vanilla_trend', name: 'Vanilla Trend Rider',
-    description: 'Vanilla Call/Put in strong trends. Uncapped payout. Trailing exit locks in gains.',
-    assetClass: 'synthetic_binary', contractClass: 'vanilla',
-    baseRate: 0.35,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationMinutes: 60,
-      requireStrongTrend: true, minAtrRatio: 1.2, minConsensusAgreeing: 2,
-      barrier: '+0.00',
-      trailingEnabled: true, trailingActivateAfterUSD: 5.0, trailingRetracePct: 40,
-      shadowWinsRequired: 0,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const { state, consensus, config } = ctx;
-      if (!state) return wait('No market state');
-      const regime = state.regime && state.regime.code;
-      const isStrongTrend = regime === 'STRONG_TREND_BULL' || regime === 'STRONG_TREND_BEAR';
-      if (config.requireStrongTrend && !isStrongTrend) return wait(`Not strong trend: regime=${regime || '?'}`);
-      const volRatio = state.volatility && state.volatility.ratio;
-      if (Number.isFinite(volRatio) && volRatio < config.minAtrRatio) return wait(`ATR ratio ${volRatio.toFixed(2)} < ${config.minAtrRatio} (not expanding)`);
-      const c = consensus && consensus.consensus;
-      if (!c || c.action !== 'SIGNAL' || !c.direction) return wait('No consensus signal');
-      const agreeing = (consensus && consensus.agreeing && consensus.agreeing.length) || 0;
-      if (agreeing < config.minConsensusAgreeing) return wait(`Only ${agreeing} strategies agree (need ${config.minConsensusAgreeing})`);
-      const direction = c.direction;
-      const entry = state.price && state.price.current;
-      if (!entry || entry <= 0) return wait('No entry price');
-      const reason = `Vanilla ${direction} ATM strike=${config.barrier} (regime=${regime}, ${agreeing} agree, ATR=${Number(state.volatility?.atr || 0).toFixed(4)})`;
-      return enterVanilla(direction, config.barrier, config, reason);
-    },
-  },
-
-  turbo_breakout: {
-    id: 'turbo_breakout', name: 'Turbo Breakout',
-    description: 'Turbo Long/Short on confirmed breakouts. Uncapped payout. Trailing exit locks in gains.',
-    assetClass: 'synthetic_binary', contractClass: 'turbo',
-    baseRate: 0.30,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1, durationMinutes: 15,
-      barrierAtrOffset: 0.5, requireBreakoutPattern: true, minAtrRatio: 1.3,
-      trailingEnabled: true, trailingActivateAfterUSD: 2.0, trailingRetracePct: 25,
-      turboTakeProfit: null,
-      shadowWinsRequired: 0,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const { state, prediction, config } = ctx;
-      if (!state || !prediction) return wait('No state/prediction');
-      if (config.requireBreakoutPattern) {
-        const patterns = (prediction.pattern && prediction.pattern.patterns) || [];
-        const isUp = patterns.indexOf('breakout_up') >= 0;
-        const isDown = patterns.indexOf('breakout_down') >= 0;
-        if (!isUp && !isDown) return wait('No breakout pattern detected');
-      }
-      const volRatio = state.volatility && state.volatility.ratio;
-      if (Number.isFinite(volRatio) && volRatio < config.minAtrRatio) return wait(`ATR ratio ${volRatio.toFixed(2)} < ${config.minAtrRatio} (no expansion)`);
-      const atr = state.volatility && state.volatility.atr;
-      if (!atr || atr <= 0) return wait('No ATR available');
-      const entry = state.price && state.price.current;
-      if (!entry || entry <= 0) return wait('No entry price');
-      const direction = prediction.direction;
-      if (direction !== 'BUY' && direction !== 'SELL') return wait(`Prediction direction=${direction} (need BUY or SELL)`);
-      const cushion = atr * config.barrierAtrOffset;
-      const precision = getBarrierPrecision(config.symbol);
-      const signedBarrier = (direction === 'BUY' ? '-' : '+') + cushion.toFixed(precision);
-      const reason = `Turbo ${direction} barrier=${signedBarrier} (ATR=${atr.toFixed(precision)}, breakout confirmed)`;
-      return enterTurbo(direction, signedBarrier, config, reason);
-    },
-  },
-
-  accumulator_scalper: {
-    id: 'accumulator_scalper', name: 'Accumulator Scalper',
-    description: 'Accumulator on tight ranges. 3%/tick compounding, take-profit at 2x stake. Regime check toggleable via checkRegime (default ON).',
-    assetClass: 'synthetic_binary', contractClass: 'accumulator',
-    baseRate: 0.30,
-    defaultConfig: {
-      symbol: 'R_100', stake: 1,
-      growthRatePct: 3, durationTicks: 30,
-      accumulatorTakeProfit: 2,
-      maxRangePct: 0.08, rangeLookbackTicks: 20,
-      checkRegime: true,
-      shadowWinsRequired: 0,
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-    },
-    evaluate(ctx) {
-      const { state, digitView, config } = ctx;
-      if (!state && !digitView) return wait('No market state');
-      const prices = digitView && Array.isArray(digitView.recentPrices) ? digitView.recentPrices.slice(-config.rangeLookbackTicks) : null;
-      if (!prices || prices.length < 10) return wait(`Not enough recent prices for range check (${prices ? prices.length : 0})`);
-      const highs = Math.max(...prices);
-      const lows = Math.min(...prices);
-      const mids = (highs + lows) / 2;
-      if (!Number.isFinite(mids) || mids <= 0) return wait('Invalid price data');
-      const rangePct = ((highs - lows) / mids) * 100;
-      if (rangePct > config.maxRangePct) return wait(`Range ${rangePct.toFixed(3)}% > ${config.maxRangePct}% (high=${highs.toFixed(2)}, low=${lows.toFixed(2)})`);
-
-      if (config.checkRegime !== false) {
-        const regime = state && state.regime && state.regime.code;
-        if (regime && regime !== 'RANGING' && regime !== 'WEAK_TREND') {
-          return wait(`Regime ${regime} (need RANGING or low-vol)`);
-        }
-      }
-
-      const growthRate = (Number(config.growthRatePct) || 3) / 100;
-      const ticks = Number(config.durationTicks) || 30;
-      const maxMultiplier = Math.pow(1 + growthRate, ticks);
-      const tp = config.accumulatorTakeProfit != null ? `$${config.accumulatorTakeProfit}` : 'none';
-      const reason = `ACCU ${(growthRate * 100).toFixed(1)}%/tick × ${ticks}t TP=${tp} (range=${rangePct.toFixed(3)}%, max ${maxMultiplier.toFixed(1)}× stake)`;
-      return enterAccumulator(growthRate, config, reason);
-    },
-  },
-
-  // ── Threshold Switch Recovery (1) — NEW, ported from RTS DBot ──
-  //
-  // Reference implementation of the recovery pattern. Fixed barrier + side,
-  // bets every cycle. After `recoveryLossesThreshold` consecutive losses,
-  // switches to `recoveryBarrier` / `recoverySide` / `recoveryStake` for
-  // exactly `recoveryTrades` trades, then resets to base.
-  //
-  // The recovery STATE MACHINE lives in runner.js (ctx.recovery), not here.
-  // This evaluate() just reads ctx.recovery and produces the correct
-  // ENTER signal for whatever phase we're in.
-  threshold_switch_recovery: {
-    id: 'threshold_switch_recovery', name: 'Threshold Switch Recovery',
-    description: 'Fixed-barrier OVER/UNDER with one-shot recovery flip after N losses. Ported from the RTS DBot. Base defaults: OVER 6 @ $1; recovery: UNDER 4 @ $4 after 2 losses. Ticks=1, TP=$5, SL=$5.',
-    assetClass: 'synthetic_digit', contractClass: 'digit',
-    baseRate: 0.40,
-    defaultConfig: {
-      // ── Base trade ──
-      symbol: '1HZ100V', stake: 1, durationTicks: 1,
-      barrier: 6, side: 'OVER',
-
-      // ── Recovery (Threshold Switch) — ON by default for this bot ──
-      recoveryEnabled: true,
-      recoveryLossesThreshold: 2,
-      recoveryStake: 4,
-      recoveryBarrier: 4,
-      recoverySide: 'UNDER',
-      recoveryTrades: 1,
-
-      // ── Session risk (TP / SL in dollars) ──
-      botTakeProfit: 5, botStopLoss: 5,
-      maxStake: 50, trailingDrawdownPct: 0, stopAfterLosses: 0,
-
-      // ── Other subsystems OFF ──
-      flipEnabled: false, flipBelowPct: 48, flipMinTrades: 20, flipStableTrades: 20,
-      shadowWinsRequired: 0, shadowObservational: false, shadowStake: 0.35,
       compoundEnabled: false,
     },
     evaluate(ctx) {
-      const { config: c, recovery: r } = ctx;
-
-      // Recovery phase — read the live state machine (populated by runner)
-      if (r && r.enabled && r.inRecovery) {
-        const ct = r.currentSide === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-        const tempCfg = { ...c, stake: r.currentStake, durationTicks: c.durationTicks };
-        return enterDigitBarrier(
-          ct, r.currentBarrier, tempCfg,
-          `RECOVERY ${r.currentSide} ${r.currentBarrier} @ $${r.currentStake.toFixed(2)} ` +
-          `(triggered after ${r.threshold}L · trade ${r.tradesInRecovery + 1}/${r.maxTrades} · total triggers=${r.triggerCount})`
-        );
-      }
-
-      // Base phase
-      const ct = c.side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-      return enterDigitBarrier(
-        ct, Number(c.barrier), c,
-        `BASE ${c.side} ${c.barrier} @ $${Number(c.stake).toFixed(2)} ` +
-        `(losses to recovery=${r ? Math.max(0, r.threshold - r.lossCount) : 'n/a'})`
-      );
+      return evaluateAdaptiveBot(ctx, side, barrier);
     },
-  },
+  };
+}
+
+const BOTS = {
+  adaptive_over_0: makeAdaptiveBot(
+    'adaptive_over_0',
+    'Adaptive OVER 0',
+    'OVER', 0,
+    'Adaptive Over 0. Watches runs of zero (the only losing digit for OVER 0). Enters when zero-streak hits the learned threshold. 90% theoretical win rate, very low payout. 1-tick expiry.'
+  ),
+  adaptive_over_1: makeAdaptiveBot(
+    'adaptive_over_1',
+    'Adaptive OVER 1',
+    'OVER', 1,
+    'Adaptive Over 1. Watches runs of digits ≤1. Enters when losing streak hits learned threshold. 80% theoretical win rate. 1-tick expiry.'
+  ),
+  adaptive_over_2: makeAdaptiveBot(
+    'adaptive_over_2',
+    'Adaptive OVER 2',
+    'OVER', 2,
+    'Adaptive Over 2. Watches runs of digits ≤2. Enters when losing streak hits learned threshold. 70% theoretical win rate. 1-tick expiry.'
+  ),
+  adaptive_over_3: makeAdaptiveBot(
+    'adaptive_over_3',
+    'Adaptive OVER 3',
+    'OVER', 3,
+    'Adaptive Over 3. Watches runs of digits ≤3. Enters when losing streak hits learned threshold. 60% theoretical win rate. 1-tick expiry.'
+  ),
+  adaptive_over_4: makeAdaptiveBot(
+    'adaptive_over_4',
+    'Adaptive OVER 4',
+    'OVER', 4,
+    'Adaptive Over 4. Watches runs of digits ≤4. Enters when losing streak hits learned threshold. 50% theoretical win rate, ~2× payout. 1-tick expiry.'
+  ),
+  adaptive_under_5: makeAdaptiveBot(
+    'adaptive_under_5',
+    'Adaptive UNDER 5',
+    'UNDER', 5,
+    'Adaptive Under 5. Watches runs of digits ≥5. Enters when losing streak hits learned threshold. 50% theoretical win rate, ~2× payout. 1-tick expiry.'
+  ),
+  adaptive_under_6: makeAdaptiveBot(
+    'adaptive_under_6',
+    'Adaptive UNDER 6',
+    'UNDER', 6,
+    'Adaptive Under 6. Watches runs of digits ≥6. Enters when losing streak hits learned threshold. 60% theoretical win rate. 1-tick expiry.'
+  ),
+  adaptive_under_7: makeAdaptiveBot(
+    'adaptive_under_7',
+    'Adaptive UNDER 7',
+    'UNDER', 7,
+    'Adaptive Under 7. Watches runs of digits ≥7. Enters when losing streak hits learned threshold. 70% theoretical win rate. 1-tick expiry.'
+  ),
+  adaptive_under_8: makeAdaptiveBot(
+    'adaptive_under_8',
+    'Adaptive UNDER 8',
+    'UNDER', 8,
+    'Adaptive Under 8. Watches runs of digits ≥8. Enters when losing streak hits learned threshold. 80% theoretical win rate. 1-tick expiry.'
+  ),
 };
 
 // ── Session-level risk defaults (applied to ALL bots) ──
@@ -1306,15 +724,6 @@ for (const id in BOTS) {
   }
 }
 
-// ── Threshold Switch Recovery defaults ──
-// Applied to every synthetic_digit + synthetic_binary bot so the recovery
-// config group appears in their start form. Off by default everywhere
-// except threshold_switch_recovery (which opts in via its own defaultConfig).
-//
-// IMPORTANT: only bots whose evaluate() reads ctx.recovery will do
-// barrier/side switching. For other bots, recovery only escalates STAKE
-// (via runner's _getEffectiveStake). That is intentional — the existing
-// z-score / binary bots produce their own contractType every cycle.
 const RECOVERY_DEFAULTS = {
   recoveryEnabled: false,
   recoveryMode: 'threshold_switch',
@@ -1331,27 +740,6 @@ for (const id in BOTS) {
     BOTS[id].defaultConfig = Object.assign({}, RECOVERY_DEFAULTS, BOTS[id].defaultConfig);
   }
 }
-
-// ── High-variance overrides ──
-BOTS.touch_hunter.defaultConfig.stopAfterLosses = 0;
-BOTS.touch_hunter.defaultConfig.botTakeProfit = 0;
-BOTS.touch_hunter.defaultConfig.botStopLoss = 0;
-
-BOTS.vanilla_trend.defaultConfig.stopAfterLosses = 0;
-BOTS.vanilla_trend.defaultConfig.botTakeProfit = 0;
-BOTS.vanilla_trend.defaultConfig.botStopLoss = 0;
-
-BOTS.turbo_breakout.defaultConfig.stopAfterLosses = 0;
-BOTS.turbo_breakout.defaultConfig.botTakeProfit = 0;
-BOTS.turbo_breakout.defaultConfig.botStopLoss = 0;
-
-BOTS.accumulator_scalper.defaultConfig.stopAfterLosses = 5;
-
-BOTS.rise_fall_momentum.defaultConfig.stopAfterLosses = 0;
-BOTS.rise_fall_streak.defaultConfig.stopAfterLosses   = 0;
-BOTS.rise_fall_breakout.defaultConfig.stopAfterLosses = 0;
-BOTS.vol_high_low.defaultConfig.stopAfterLosses       = 0;
-BOTS.vol_scalper.defaultConfig.stopAfterLosses        = 0;
 
 function getBot(id) { return BOTS[id] || null; }
 function listBots() { return Object.values(BOTS); }
