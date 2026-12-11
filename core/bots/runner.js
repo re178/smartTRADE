@@ -1123,6 +1123,14 @@ class BotRunner extends EventEmitter {
         ctx.recovery = null;
       }
 
+      // [FEATURE-ADAPTIVE] Expose per-instance persistent state to evaluate().
+      // The 9 new Adaptive Over/Under bots use this to hold their observation
+      // phase, derived entry rules, and internal recovery state across cycles.
+      // Keyed on the instance (not ctx) because ctx is rebuilt fresh every
+      // cycle — only instance._adaptiveState survives between evaluate() calls.
+      if (!instance._adaptiveState) instance._adaptiveState = {};
+      ctx.adaptiveState = instance._adaptiveState;
+
       if (bot.assetClass === 'fx') {
         const state = await deepMarketState.compute(instance.symbol, timeframe, 200).catch(() => null);
         if (!state) { instance.lastReason = 'no deep state'; return; }
