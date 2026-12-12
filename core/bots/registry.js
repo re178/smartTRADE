@@ -1,30 +1,29 @@
 // core/bots/registry.js
-// 9 Adaptive Over/Under bots (RTS specification).
+// 9 Adaptive Over/Under bots (RTS specification) + 3 Sequence bots.
 //
-// Design intent:
+// Design intent (adaptive bots):
 //   OBSERVE → IDENTIFY → ESTABLISH CONDITIONS → EXECUTE → REASSESS → ADAPT
 //
-// Each bot is independent. Over 0-4 and Under 5-8. Each bot learns its
-// own entry threshold from live tick behaviour during a 1-minute observation
-// window, trades for 1 minute, then re-observes. Recovery is bot-local:
-// on loss, entries pause, and re-entry requires a STRICTER threshold than
-// the base rule (default 1.5×, configurable). No stake escalation is ever
-// applied here — that would be handled at the runner level if enabled,
-// and is disabled by default for these bots.
+// [FEATURE-SEQUENCE-BOTS] Adds 3 order-of-fire sequence bots:
+//   sequence_over3_under6_double      — fixed OV3 → UN6 → UN6 loop
+//   sequence_over1_under8_recover_over3 — OV1 ↔ UN8 primary, OV3 recovery
+//   sequence_over2_over3_under6        — OV2 → OV3 → UN6 staged escalation
 //
-// Adaptive OFF: the bot uses adaptiveDefaultStreakThreshold as a fixed
-// rule and skips the observation phase entirely — trading begins on the
-// first cycle. Adaptive ON: full cycle.
+// These bots perform NO market analysis. They fire DIGITOVER/DIGITUNDER
+// contracts in a fixed or outcome-driven order. Designed for use when the
+// human has already decided to trade (manual analysis done). Default config
+// disables shadow, flip, compound and threshold-switch recovery — the
+// sequence itself is the entire entry/recovery logic.
+//
+// State persistence: sequence state lives in ctx.adaptiveState (the same
+// per-instance bucket the adaptive bots use), so no runner changes are
+// required. Trade closes are detected by comparing stats.closedTrades to
+// a previously-seen value; the win/loss of the trade that just closed is
+// inferred from stats.wins / stats.losses deltas.
 //
 // [FIX-ADAPTIVE-CONFIGURABLE] All previously hardcoded thresholds in the
-// adaptive logic are now config fields (present in defaultConfig, therefore
-// rendered in the form and submitted at Start):
-//   adaptiveMinSamplesForLearning      — min ticks before a learned rule is trusted
-//   adaptiveMinThreshold               — clamp lower bound for learned threshold
-//   adaptiveMaxThreshold               — clamp upper bound for learned threshold
-//   adaptiveMaxObservationBuffer       — rolling observation buffer cap
-//   adaptiveRecoveryStricterMultiplier — how much stricter the recovery threshold is
-//   adaptivePostEntryCooldownMs        — cooldown after every ENTER before the next fire
+// adaptive logic are config fields (present in defaultConfig, therefore
+// rendered in the form and submitted at Start).
 
 'use strict';
 
@@ -600,6 +599,176 @@ function makeAdaptiveBot(id, name, side, barrier, description) {
   };
 }
 
+// ════════════════════════════════════════════════════════════════
+// SEQUENCE BOTS — order-of-fire sequencers (no market analysis)
+// ════════════════════════════════════════════════════════════════
+//
+// Shared state lives in ctx.adaptiveState under a _seqInit guard so it
+// coexists safely with adaptive bots if a future bot is both. State:
+//   step           — current sequence position (bot-specific shape)
+//   lastSeenClosed — stats.closedTrades at last evaluate() call
+//   lastSeenWins   — stats.wins at last evaluate() call
+//   lastSeenLosses — stats.losses at last evaluate() call
+//
+// On each evaluate() we compare current stats.closedTrades to
+// lastSeenClosed. When it grows, a trade has settled — we infer the
+// outcome from the wins/losses deltas and call botDef.advance(state, result).
+
+function ensureSequenceState(ctx, initialStep) {
+  const a = ctx.adaptiveState;
+  if (!a._seqInit) {
+    a._seqInit = true;
+    a.step = initialStep;
+    a.lastSeenClosed = Number(ctx.stats && ctx.stats.closedTrades) || 0;
+    a.lastSeenWins = Number(ctx.stats && ctx.stats.wins) || 0;
+    a.lastSeenLosses = Number(ctx.stats && ctx.stats.losses) || 0;
+  }
+  return a;
+}
+
+function evaluateSequenceBot(ctx, botDef) {
+  // We don't use digit content, but the runner only calls us when there's
+  // a live digit view. Guard against a corrupt payload — wait one cycle.
+  if (!ctx.digitView || !ctx.digitView.sampleSize) {
+    return wait('Waiting for digit feed');
+  }
+
+  const stats = ctx.stats || {};
+  const a = ensureSequenceState(ctx, botDef.initialStep);
+
+  // ── Detect trade close → advance step ──
+  const closed = Number(stats.closedTrades) || 0;
+  if (closed > a.lastSeenClosed) {
+    const dW = (Number(stats.wins) || 0) - a.lastSeenWins;
+    const dL = (Number(stats.losses) || 0) - a.lastSeenLosses;
+    const lastResult = dW > dL ? 'WIN' : (dL > dW ? 'LOSS' : null);
+    botDef.advance(a, lastResult);
+    a.lastSeenClosed = closed;
+    a.lastSeenWins = Number(stats.wins) || 0;
+    a.lastSeenLosses = Number(stats.losses) || 0;
+  }
+
+  // ── Defensive: entries > closed means a trade is open or unsettled.
+  //    The runner already blocks this via _pendingContracts, but stay safe.
+  if ((Number(stats.entries) || 0) > closed) {
+    return wait('Previous trade still settling');
+  }
+
+  const step = botDef.current(a);
+  const contractType = step.side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+
+  return {
+    action: 'ENTER',
+    direction: contractType,
+    reasons: [step.label],
+    tradeParams: {
+      symbol: ctx.config.symbol,
+      contractType,
+      barrier: step.barrier,
+      stake: ctx.config.stake,
+      duration: ctx.config.durationTicks,
+      durationUnit: 't',
+      contractClass: 'digit',
+    },
+  };
+}
+
+function makeSequenceBot(id, name, description, botDef) {
+  return {
+    id,
+    name,
+    description,
+    assetClass: 'synthetic_digit',
+    contractClass: 'digit',
+    baseRate: 0, // no single theoretical rate — depends on step
+    defaultConfig: {
+      // ── Core trade ──
+      symbol: '1HZ100V',
+      stake: 1,
+      durationTicks: 1,
+
+      // ── Safety: no loss-based auto-stop (user controls this manually) ──
+      stopAfterLosses: 0,
+
+      // ── Neutralise everything that would fight the sequence ──
+      flipEnabled: false,
+      shadowWinsRequired: 0,
+      shadowObservational: false,
+      compoundEnabled: false,
+      recoveryEnabled: false,
+
+      // TP / SL / trailing left at RISK_DEFAULTS so the user can cap
+      // total session PnL. Set any to 0 in the form to disable.
+    },
+    evaluate(ctx) {
+      return evaluateSequenceBot(ctx, botDef);
+    },
+  };
+}
+
+// ── Bot 58 definition ──
+const BOT_58_SEQ = {
+  initialStep: 0,
+  current(a) {
+    const seq = [
+      { side: 'OVER',  barrier: 3, label: 'SEQ 1/3 · OVER 3' },
+      { side: 'UNDER', barrier: 6, label: 'SEQ 2/3 · UNDER 6' },
+      { side: 'UNDER', barrier: 6, label: 'SEQ 3/3 · UNDER 6' },
+    ];
+    return seq[a.step % 3];
+  },
+  advance(a) {
+    // Outcomes are ignored — fixed loop.
+    a.step = ((Number(a.step) || 0) + 1) % 3;
+  },
+};
+
+// ── Bot 59 definition ──
+const BOT_59_SEQ = {
+  initialStep: 'P1',
+  current(a) {
+    const map = {
+      P1:  { side: 'OVER',  barrier: 1, label: 'PRIMARY · OVER 1' },
+      P2:  { side: 'UNDER', barrier: 8, label: 'PRIMARY · UNDER 8' },
+      REC: { side: 'OVER',  barrier: 3, label: 'RECOVERY · OVER 3' },
+    };
+    return map[a.step] || map.P1;
+  },
+  advance(a, result) {
+    if (a.step === 'P1') {
+      a.step = result === 'WIN' ? 'P2' : 'REC';
+    } else if (a.step === 'P2') {
+      a.step = result === 'WIN' ? 'P1' : 'REC';
+    } else if (a.step === 'REC') {
+      if (result === 'WIN') a.step = 'P1';
+      // loss → stay REC (retry OVER 3 until it wins)
+    }
+  },
+};
+
+// ── Bot 60 definition ──
+const BOT_60_SEQ = {
+  initialStep: 'S1',
+  current(a) {
+    const map = {
+      S1: { side: 'OVER',  barrier: 2, label: 'STAGE 1 · OVER 2' },
+      S2: { side: 'OVER',  barrier: 3, label: 'STAGE 2 · OVER 3' },
+      S3: { side: 'UNDER', barrier: 6, label: 'STAGE 3 · UNDER 6' },
+    };
+    return map[a.step] || map.S1;
+  },
+  advance(a, result) {
+    if (a.step === 'S1') {
+      a.step = result === 'WIN' ? 'S1' : 'S2';
+    } else if (a.step === 'S2') {
+      a.step = result === 'WIN' ? 'S1' : 'S3';
+    } else if (a.step === 'S3') {
+      // UNDER 6 is the final recovery stage — win or loss resets to OVER 2.
+      a.step = 'S1';
+    }
+  },
+};
+
 const BOTS = {
   adaptive_over_0: makeAdaptiveBot(
     'adaptive_over_0',
@@ -654,6 +823,26 @@ const BOTS = {
     'Adaptive UNDER 8',
     'UNDER', 8,
     'Adaptive Under 8. Watches runs of digits ≥8. Enters when losing streak hits learned threshold. 80% theoretical win rate. 1-tick expiry.'
+  ),
+
+  // ── [FEATURE-SEQUENCE-BOTS] ──
+  sequence_over3_under6_double: makeSequenceBot(
+    'sequence_over3_under6_double',
+    '58 · OVER 3 – UNDER 6 – UNDER 6 Double Trader',
+    'Fixed 3-trade sequence: OVER 3 → UNDER 6 → UNDER 6, looping forever. Outcomes ignored — this bot does not adapt. Designed for manual sessions where you\'ve already decided to trade. No shadow, no flip, no compound, no threshold-switch recovery. 1-tick expiry default.',
+    BOT_58_SEQ
+  ),
+  sequence_over1_under8_recover_over3: makeSequenceBot(
+    'sequence_over1_under8_recover_over3',
+    '59 · OVER 1 – UNDER 8 – Recover OVER 3 Trader',
+    'Alternates PRIMARY between OVER 1 and UNDER 8 on each win. Any primary loss triggers the OVER 3 recovery trade. Recovery win → back to OVER 1. Recovery loss → retry OVER 3. No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
+    BOT_59_SEQ
+  ),
+  sequence_over2_over3_under6: makeSequenceBot(
+    'sequence_over2_over3_under6',
+    '60 · OVER 2 – OVER 3 – Switch to UNDER 6 Trader',
+    'Staged escalation bot. Starts OVER 2. Consecutive losses escalate: OVER 2 → OVER 3 → UNDER 6. Any win resets to OVER 2. UNDER 6 (final stage) resolves to OVER 2 regardless of outcome. No analysis, no adaptive logic, no shadow, no compound, no threshold-switch recovery. 1-tick expiry default.',
+    BOT_60_SEQ
   ),
 };
 
