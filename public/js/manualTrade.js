@@ -25,6 +25,17 @@
 // ─── PREWARM KEEPALIVE ─────────────────────────────────────────────
 // While auto mode is ON, prewarm refreshes every 2s for the current
 // config. On recovery trigger, immediate prewarm for recovery config.
+//
+// ─── [FEATURE-HIGH-FREQ] ───────────────────────────────────────────
+// Rolling client-side digit window (10–1000 ticks, user-selected via
+// dropdown). Highlights the TOP 3 digits by frequency with a soft
+// light-green ring. The SAME window drives:
+//   • the % shown inside each digit card
+//   • the OVER/UNDER win% shown on the side buttons + EXECUTE button
+//   • the green-ring highlight
+// Seeded from server recentDigits on first tick so warm-up is instant
+// whenever the server provides them. Falls back to server digitFreq
+// while the ring is below 10 samples.
 
 'use strict';
 
@@ -58,6 +69,12 @@
     perSymbol: {},              // { normSym: { digits, matrix, rowTotals, batch, ... } }
     perBarrierState: {},        // { 'R100_OVER_4': { accumLoss, recoveryCount, suspended } }
     payoutCache: {},            // { 'R100_OVER_4': { payout, at } }
+    // [FEATURE-HIGH-FREQ] Client-side rolling digit window
+    digitRing: [],              // oldest → newest, capped at HIGH_FREQ_MAX
+    digitRingSeeded: false,     // true once seeded from server recentDigits
+    highFreqSampleSize: 100,    // user-selected window N
+    lastHighFreqSet: null,      // Set<number> from last renderDigitsPatch (used by flashDigit)
+    lastDist: null,             // last computed distribution (debugging)
   };
 
   const SYMBOLS = [
@@ -79,6 +96,13 @@
   const R2_MIN_ROW_SAMPLES = 10;  // min transitions per row for B
   const R2_BATCH_SIZE = 100;      // discrete batch for C and D's E3
   const R2_ALPHA = 0.05 / 12;     // Bonferroni-corrected binomial α
+
+  // [FEATURE-HIGH-FREQ] tuning
+  const HIGH_FREQ_PRESETS = [10, 25, 50, 100, 200, 500, 1000];
+  const HIGH_FREQ_MAX = 1000;
+  const HIGH_FREQ_TOP_N = 3;
+  const HIGH_FREQ_MIN_WINDOW = 10;
+  const HIGH_FREQ_SHADOW = '0 0 0 3px #86efac, 0 0 12px rgba(134, 239, 172, 0.55)';
 
   let pollTimer = null, symbolPollTimer = null;
   function $(id) { return document.getElementById(id); }
@@ -104,6 +128,108 @@
 
   function barrierKey(symbol, side, barrier) {
     return `${normalizeSym(symbol)}_${side}_${barrier}`;
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  //  [FEATURE-HIGH-FREQ] ROLLING DIGIT WINDOW + DISTRIBUTION
+  // ═══════════════════════════════════════════════════════════════
+  function resetDigitRing() {
+    S.digitRing = [];
+    S.digitRingSeeded = false;
+    S.lastHighFreqSet = null;
+    S.lastDist = null;
+  }
+
+  function pushDigitToRing(digit) {
+    if (!Number.isFinite(digit)) return;
+
+    if (!S.digitRingSeeded) {
+      S.digitRingSeeded = true;
+      // Seed from server's recentDigits if the server provides them
+      const recent = S.view && Array.isArray(S.view.recentDigits) ? S.view.recentDigits : [];
+      if (recent.length > 0) {
+        const seed = recent.slice(-HIGH_FREQ_MAX).map(Number).filter(Number.isFinite);
+        S.digitRing = seed;
+      }
+      // If seeding already ends with this digit, don't duplicate
+      if (S.digitRing.length > 0 && S.digitRing[S.digitRing.length - 1] === digit) return;
+    }
+
+    S.digitRing.push(digit);
+    if (S.digitRing.length > HIGH_FREQ_MAX) S.digitRing.shift();
+  }
+
+  function computeWindowDistribution() {
+    const n = Math.max(HIGH_FREQ_MIN_WINDOW, Math.min(HIGH_FREQ_MAX, Number(S.highFreqSampleSize) || 100));
+    const ring = S.digitRing || [];
+
+    if (ring.length < HIGH_FREQ_MIN_WINDOW) {
+      // Warm-up: fall back to server distribution if available
+      if (S.view && Array.isArray(S.view.digitFreq) && Number(S.view.sampleSize) > 0) {
+        const counts = S.view.digitFreq.map(Number);
+        const total = Number(S.view.sampleSize);
+        const pcts = counts.map(c => (c / total) * 100);
+        return { source: 'server', counts, pcts, total, targetN: n, ringLen: ring.length };
+      }
+      return { source: 'empty', counts: null, pcts: null, total: 0, targetN: n, ringLen: ring.length };
+    }
+
+    const windowArr = ring.length <= n ? ring : ring.slice(ring.length - n);
+    const counts = new Array(10).fill(0);
+    for (const d of windowArr) counts[d]++;
+    const total = windowArr.length;
+    const pcts = counts.map(c => (c / total) * 100);
+    return { source: 'ring', counts, pcts, total, targetN: n, ringLen: ring.length };
+  }
+
+  function computeHighFreqSet(dist) {
+    const set = new Set();
+    if (!dist || !dist.pcts || dist.total < HIGH_FREQ_MIN_WINDOW) return set;
+    const indexed = dist.pcts.map((p, d) => ({ d, p }));
+    indexed.sort((a, b) => b.p - a.p || a.d - b.d);
+    for (let i = 0; i < HIGH_FREQ_TOP_N && i < indexed.length; i++) {
+      if (indexed[i].p > 0) set.add(indexed[i].d);
+    }
+    return set;
+  }
+
+  function pctOverFromDist(dist, b) {
+    if (!dist || !dist.counts || !dist.total || b >= 9) return 0;
+    let c = 0;
+    for (let d = b + 1; d <= 9; d++) c += dist.counts[d];
+    return (c / dist.total) * 100;
+  }
+  function pctUnderFromDist(dist, b) {
+    if (!dist || !dist.counts || !dist.total || b <= 0) return 0;
+    let c = 0;
+    for (let d = 0; d < b; d++) c += dist.counts[d];
+    return (c / dist.total) * 100;
+  }
+  function digitPctFromDist(dist, d) {
+    if (!dist || !dist.pcts || !dist.total) return 0;
+    return Number(dist.pcts[d] || 0);
+  }
+
+  function updateSampleFillLabel(dist) {
+    const el = $('mtSampleFill'); if (!el) return;
+    if (!dist || dist.source === 'empty') {
+      el.textContent = '(waiting for ticks)';
+      el.className = 'text-muted ms-1';
+      return;
+    }
+    const target = dist.targetN || 100;
+    const used = dist.total || 0;
+    if (dist.source === 'ring' && used < target) {
+      el.textContent = `(${used}/${target} filling)`;
+      el.className = 'text-warning ms-1';
+    } else if (dist.source === 'ring') {
+      el.textContent = `(${used} ticks)`;
+      el.className = 'text-muted ms-1';
+    } else {
+      // server fallback — transitional
+      el.textContent = `(server ${used})`;
+      el.className = 'text-muted ms-1';
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -519,6 +645,10 @@
     }
 
     if (!$('mtRoot')) return;
+
+    // [FEATURE-HIGH-FREQ] Push BEFORE render so the patch sees fresh data
+    if (newTick) pushDigitToRing(S.lastDigit);
+
     if (S.digitRefs) renderDigitsPatch(); else renderDigits();
     if (newTick) {
       // Update per-symbol structures (rolling digits, matrix, batch)
@@ -529,6 +659,9 @@
       renderLastTick();
       renderTickHistory();
       if (S.autoMode) evaluateAutoFire();
+      // Refresh percentage displays that depend on the ring window
+      renderSide();
+      renderExecute();
       renderStatus();
     }
   }
@@ -635,20 +768,6 @@
   // ═══════════════════════════════════════════════════════════════
   //  STATS
   // ═══════════════════════════════════════════════════════════════
-  function pctOver(view, b) {
-    if (!view || !view.digitFreq || !view.sampleSize || b >= 9) return 0;
-    let c = 0; for (let d = b + 1; d <= 9; d++) c += Number(view.digitFreq[d] || 0);
-    return (c / view.sampleSize) * 100;
-  }
-  function pctUnder(view, b) {
-    if (!view || !view.digitFreq || !view.sampleSize || b <= 0) return 0;
-    let c = 0; for (let d = 0; d < b; d++) c += Number(view.digitFreq[d] || 0);
-    return (c / view.sampleSize) * 100;
-  }
-  function digitPct(view, d) {
-    if (!view || !view.digitFreqPct) return 0;
-    return Number(view.digitFreqPct[d] || 0);
-  }
   function colorPct(p) {
     if (p >= 65) return '#0a7c3f';
     if (p >= 50) return '#15803d';
@@ -765,8 +884,18 @@
           </div>
 
           <div class="mb-2">
-            <div class="fw-bold small text-uppercase text-muted mb-2" style="letter-spacing:0.05em;">
-              <span class="badge bg-primary me-1">1</span>Click a digit to set the barrier
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+              <div class="fw-bold small text-uppercase text-muted" style="letter-spacing:0.05em;">
+                <span class="badge bg-primary me-1">1</span>Click a digit to set the barrier
+              </div>
+              <div class="small text-muted" style="white-space:nowrap;">
+                <i class="fas fa-eye me-1"></i>Sample:
+                <select id="mtSampleSize" class="form-select form-select-sm d-inline-block align-middle" style="width:auto; font-size:0.75rem; padding:2px 24px 2px 6px;">
+                  ${HIGH_FREQ_PRESETS.map(nn => `<option value="${nn}" ${nn === S.highFreqSampleSize ? 'selected' : ''}>${nn}</option>`).join('')}
+                </select>
+                <span id="mtSampleFill" class="text-muted ms-1" style="font-size:0.7rem;"></span>
+                <span class="text-muted" style="font-size:0.7rem;">· <span style="color:#86efac; font-weight:700;">●</span> top ${HIGH_FREQ_TOP_N}</span>
+              </div>
             </div>
             <div style="position:relative;">
               <div id="mtDigitStrip" class="d-flex gap-1 w-100" style="min-height:82px;"></div>
@@ -831,7 +960,7 @@
       const card = document.createElement('div');
       card.className = 'mt-digit-card';
       card.dataset.digit = String(d);
-      card.style.cssText = 'flex:1; min-width:0; border:1px solid #dee2e6; background:#fff;border-radius:8px; padding:8px 4px; cursor:pointer; text-align:center;transition:border 0.12s, background 0.12s;';
+      card.style.cssText = 'flex:1; min-width:0; border:1px solid #dee2e6; background:#fff;border-radius:8px; padding:8px 4px; cursor:pointer; text-align:center;transition:border 0.12s, background 0.12s, box-shadow 0.25s;';
       const num = document.createElement('div');
       num.style.cssText = 'font-size:1.5rem; font-weight:800; line-height:1; color:#212529;';
       num.textContent = String(d);
@@ -873,24 +1002,38 @@
 
   function renderDigitsPatch() {
     if (!S.digitRefs) return;
-    const view = S.view;
+
+    // [FEATURE-HIGH-FREQ] Compute distribution once, reuse everywhere
+    const dist = computeWindowDistribution();
+    const highSet = computeHighFreqSet(dist);
+    S.lastDist = dist;
+    S.lastHighFreqSet = highSet;
+
+    const hasData = !!dist.counts && dist.total > 0;
+
     for (let d = 0; d <= 9; d++) {
       const r = S.digitRefs[d]; if (!r) continue;
-      if (!view) {
+      if (!hasData) {
         r.pctEl.textContent = '—';
         r.overEl.textContent = 'O —'; r.overEl.style.color = '#adb5bd';
         r.underEl.textContent = 'U —'; r.underEl.style.color = '#adb5bd';
         r.card.style.border = '1px solid #dee2e6'; r.card.style.background = '#fff';
+        r.card.style.boxShadow = '';
         r.num.style.color = '#212529';
         continue;
       }
-      const dp = digitPct(view, d); const op = pctOver(view, d); const up = pctUnder(view, d);
+      const dp = digitPctFromDist(dist, d);
+      const op = pctOverFromDist(dist, d);
+      const up = pctUnderFromDist(dist, d);
       const overValid = d < 9; const underValid = d > 0;
       const isSelected = d === S.selectedBarrier;
+      const isHigh = highSet.has(d);
       let border, bg;
       if (isSelected) { border = '3px solid #1a73e8'; bg = '#e0f2fe'; }
       else { border = '1px solid #dee2e6'; bg = '#fff'; }
       r.card.style.border = border; r.card.style.background = bg;
+      // [FEATURE-HIGH-FREQ] soft green ring for top-N digits
+      r.card.style.boxShadow = isHigh ? HIGH_FREQ_SHADOW : '';
       r.num.style.color = isSelected ? '#1a73e8' : '#212529';
       r.pctEl.textContent = dp.toFixed(1) + '%';
       if (overValid) { r.overEl.textContent = 'O ' + op.toFixed(0) + '%'; r.overEl.style.color = colorPct(op); }
@@ -898,6 +1041,8 @@
       if (underValid) { r.underEl.textContent = 'U ' + up.toFixed(0) + '%'; r.underEl.style.color = colorPct(up); }
       else { r.underEl.textContent = 'U —'; r.underEl.style.color = '#adb5bd'; }
     }
+
+    updateSampleFillLabel(dist);
   }
 
   function renderDigits() {
@@ -935,12 +1080,16 @@
 
   function flashDigit(d) {
     const card = S.digitRefs?.[d]?.card; if (!card) return;
+    // [FEATURE-HIGH-FREQ] Remember whether this digit should end up with the green ring
+    const isHigh = !!(S.lastHighFreqSet && S.lastHighFreqSet.has(d));
     card.style.transition = 'none';
     card.style.boxShadow = '0 0 0 4px #10b981, 0 0 18px rgba(16,185,129,0.5)';
     card.style.transform = 'scale(1.06)';
     setTimeout(() => {
       card.style.transition = 'border 0.12s, background 0.12s, box-shadow 0.4s, transform 0.4s';
-      card.style.boxShadow = ''; card.style.transform = 'scale(1)';
+      card.style.transform = 'scale(1)';
+      // Fade to the correct final state (green ring if high-freq, else none)
+      card.style.boxShadow = isHigh ? HIGH_FREQ_SHADOW : '';
     }, 50);
   }
 
@@ -996,6 +1145,8 @@
         S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
         S.farStreakCount = 0; S.farStreakSide = null; S.farStreakBarrier = null;
         S.autoFireCount = 0; S.lastAutoFire = null;
+        // [FEATURE-HIGH-FREQ] Reset the rolling window for the new symbol
+        resetDigitRing();
         renderSymbolStatus(); renderDigits(); renderLastTick(); renderTickHistory();
         renderR2SubSetRow(); renderExecute(); renderStatus();
         schedulePrewarm();
@@ -1029,6 +1180,8 @@
 
   function renderSide() {
     const el = $('mtSideRow'); if (!el) return;
+    const dist = computeWindowDistribution();
+    const hasData = !!dist.counts && dist.total > 0;
     const b = S.selectedBarrier;
     const overValid = b < 9; const underValid = b > 0;
     const overCls = S.selectedSide === 'OVER' ? 'btn-success' : 'btn-outline-success';
@@ -1036,11 +1189,11 @@
     el.innerHTML = `
       <button class="btn ${overCls} flex-fill" data-side="OVER" ${overValid ? '' : 'disabled'}>
         <i class="fas fa-arrow-up me-1"></i>OVER ${b}
-        ${overValid && S.view ? `<span class="ms-2 small">(${pctOver(S.view, b).toFixed(1)}%)</span>` : ''}
+        ${overValid && hasData ? `<span class="ms-2 small">(${pctOverFromDist(dist, b).toFixed(1)}%)</span>` : ''}
       </button>
       <button class="btn ${underCls} flex-fill" data-side="UNDER" ${underValid ? '' : 'disabled'}>
         <i class="fas fa-arrow-down me-1"></i>UNDER ${b}
-        ${underValid && S.view ? `<span class="ms-2 small">(${pctUnder(S.view, b).toFixed(1)}%)</span>` : ''}
+        ${underValid && hasData ? `<span class="ms-2 small">(${pctUnderFromDist(dist, b).toFixed(1)}%)</span>` : ''}
       </button>`;
     el.querySelectorAll('button[data-side]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -1064,9 +1217,11 @@
     const stopped = S.stopped;
     const invalid = (eff.side === 'OVER' && eff.barrier >= 9) || (eff.side === 'UNDER' && eff.barrier <= 0);
     const disabled = busy || stopped || invalid;
+    const dist = computeWindowDistribution();
+    const hasData = !!dist.counts && dist.total > 0;
     const winPct = eff.side === 'OVER'
-      ? (S.view ? pctOver(S.view, eff.barrier) : 0)
-      : (S.view ? pctUnder(S.view, eff.barrier) : 0);
+      ? (hasData ? pctOverFromDist(dist, eff.barrier) : 0)
+      : (hasData ? pctUnderFromDist(dist, eff.barrier) : 0);
     const btnCls = eff.isRecovery ? 'btn-warning' : (eff.side === 'OVER' ? 'btn-success' : 'btn-danger');
     const displaySym = getDropdownSymbol();
     const label = eff.isRecovery
@@ -1074,7 +1229,7 @@
       : `▶ EXECUTE · ${displaySym} · ${eff.side} ${eff.barrier} @ $${eff.stake.toFixed(2)} · ${C.ticks}t`;
     const winInfo = invalid
       ? '<span class="text-danger fw-bold">⚠ Impossible config</span>'
-      : (S.view
+      : (hasData
           ? `<span style="color:${colorPct(winPct)}; font-weight:700;">${winPct.toFixed(1)}%</span> win chance (historical)`
           : '<span class="text-muted">waiting for digit data…</span>');
     const reason = stopped
@@ -1379,6 +1534,8 @@
       S.view = null; S.lastDigit = null; S.tickHistory = []; S.lastCursorLeft = null;
       S.farStreakCount = 0; S.farStreakSide = null; S.farStreakBarrier = null;
       S.autoFireCount = 0; S.lastAutoFire = null;
+      // [FEATURE-HIGH-FREQ] Reset rolling window on symbol change
+      resetDigitRing();
       renderSymbolStatus(); renderDigits(); renderLastTick(); renderTickHistory();
       renderR2SubSetRow(); renderExecute(); renderStatus();
       const btn = $('mtAutoBtn');
@@ -1393,6 +1550,19 @@
     $('mtStake').addEventListener('input', e => { C.stake = Number(e.target.value) || 1; renderExecute(); schedulePrewarm(); });
     $('mtTp').addEventListener('input', e => { C.tp = Number(e.target.value) || 0; });
     $('mtSl').addEventListener('input', e => { C.sl = Number(e.target.value) || 0; });
+
+    // [FEATURE-HIGH-FREQ] Sample-size dropdown
+    const sampleSel = $('mtSampleSize');
+    if (sampleSel) {
+      sampleSel.value = String(S.highFreqSampleSize);
+      sampleSel.addEventListener('change', e => {
+        const v = Math.max(HIGH_FREQ_MIN_WINDOW, Math.min(HIGH_FREQ_MAX, Number(e.target.value) || 100));
+        S.highFreqSampleSize = v;
+        renderDigitsPatch();
+        renderSide();
+        renderExecute();
+      });
+    }
 
     // Recovery toggle — clears pending state when OFF
     $('mtRecEnabled').addEventListener('change', e => {
@@ -1516,6 +1686,11 @@
     strategyA, strategyB, strategyC, strategyD,
     isInFarRegion,
     refreshAvailableSymbols,
+    // [FEATURE-HIGH-FREQ] debugging helpers
+    getWindowDistribution: computeWindowDistribution,
+    getHighFreqSet: () => computeHighFreqSet(computeWindowDistribution()),
+    get digitRing() { return S.digitRing.slice(); },
+    resetDigitRing,
     get hasHandler() { return S.hasHandler; },
   };
 })();
