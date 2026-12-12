@@ -19,7 +19,33 @@
 // per-instance bucket the adaptive bots use), so no runner changes are
 // required. Trade closes are detected by comparing stats.closedTrades to
 // a previously-seen value; the win/loss of the trade that just closed is
-// inferred from stats.wins / stats.losses deltas.
+// inferred from stats.wins / stats.losses deltas, and the realized PnL
+// delta drives both loss accumulation and payout self-calibration.
+//
+// [FIX-SEQUENCE-EXACT-RECOVERY] Sequence bots now recover with an EXACT
+// stake escalation instead of a flat one. Recovery stake is computed as:
+//
+//     stake = (accumulated_losses + profit_buffer) / (payout - 1)
+//
+// Where `payout` is the multiplier Deriv pays on the specific contract
+// (e.g. 1.55× on OVER 3). On a win, profit = stake × (payout - 1) which
+// equals accumulated_losses + profit_buffer — so a single winning
+// recovery trade fully covers every prior loss AND leaves the buffer.
+//
+// Payout source priority:
+//   1. OBSERVED — auto-calibrated from any prior winning trade on the
+//      same (side, barrier). Computed as 1 + (realizedProfit / requestedStake).
+//      This is the most accurate source and improves over session time.
+//   2. ASSUMED  — conservative internal table for Deriv 1-tick digit
+//      contracts (see ASSUMED_PAYOUTS). Slightly under Deriv's real payout,
+//      so the calculated stake overshoots a touch — safe direction.
+//   3. If the required stake exceeds recoveryMaxStake (or maxStake when 0),
+//      it is capped, the reason string flags "CAPPED", and the trade fires
+//      at the cap. Recovery will be partial in that edge case — user must
+//      raise the cap or stop the bot manually.
+//
+// The accumulator resets to 0 on any WIN, so the next trade fires at base
+// stake. A loss adds |realizedProfit| to the accumulator.
 //
 // [FIX-ADAPTIVE-CONFIGURABLE] All previously hardcoded thresholds in the
 // adaptive logic are config fields (present in defaultConfig, therefore
@@ -605,14 +631,103 @@ function makeAdaptiveBot(id, name, side, barrier, description) {
 //
 // Shared state lives in ctx.adaptiveState under a _seqInit guard so it
 // coexists safely with adaptive bots if a future bot is both. State:
-//   step           — current sequence position (bot-specific shape)
-//   lastSeenClosed — stats.closedTrades at last evaluate() call
-//   lastSeenWins   — stats.wins at last evaluate() call
-//   lastSeenLosses — stats.losses at last evaluate() call
+//   step                  — current sequence position (bot-specific shape)
+//   lastSeenClosed        — stats.closedTrades at last evaluate() call
+//   lastSeenWins          — stats.wins at last evaluate() call
+//   lastSeenLosses        — stats.losses at last evaluate() call
+//   lastSeenPnl           — stats.pnl at last evaluate() call
+//   lastRequestedStake    — stake of the trade we last asked runner to place
+//   lastRequestedBarrierKey — 'OVER_3' / 'UNDER_6' / etc.
+//   accumulatedLosses     — sum of |realizedProfit| since last WIN
+//   lastKnownPayouts      — { 'OVER_3': 1.60, ... } learned from observed wins
 //
 // On each evaluate() we compare current stats.closedTrades to
 // lastSeenClosed. When it grows, a trade has settled — we infer the
-// outcome from the wins/losses deltas and call botDef.advance(state, result).
+// outcome from wins/losses deltas, compute realized PnL from the pnl
+// delta, use it to (a) calibrate payout from a win, (b) accumulate loss
+// from a loss, then advance the sequence.
+
+// [FIX-SEQUENCE-EXACT-RECOVERY] Conservative assumed payouts for Deriv
+// 1-tick digit contracts. Used only until a real payout is observed for
+// that barrier. Values are slightly below Deriv's typical payout so the
+// calculated recovery stake overshoots a touch (safe direction).
+// Real observed payouts override these automatically.
+const ASSUMED_PAYOUTS = {
+  OVER_0: 1.03,  OVER_1: 1.10,  OVER_2: 1.28,  OVER_3: 1.55,  OVER_4: 1.90,
+  OVER_5: 2.30,  OVER_6: 2.90,  OVER_7: 4.00,  OVER_8: 7.00,
+  UNDER_1: 7.00, UNDER_2: 4.00, UNDER_3: 2.90, UNDER_4: 2.30, UNDER_5: 1.90,
+  UNDER_6: 1.55, UNDER_7: 1.28, UNDER_8: 1.10, UNDER_9: 1.03,
+};
+
+function barrierKey(side, barrier) {
+  return `${side}_${Number(barrier)}`;
+}
+
+function getAssumedPayout(side, barrier) {
+  const k = barrierKey(side, barrier);
+  const v = ASSUMED_PAYOUTS[k];
+  return Number.isFinite(v) && v > 1 ? v : 1.55; // safe middle default
+}
+
+function computeRecoveryStake(side, barrier, ctx, a) {
+  const baseStake = Math.max(0.35, Number(ctx.config.stake) || 1);
+  const accLosses = Math.max(0, Number(a.accumulatedLosses) || 0);
+  const buffer = Math.max(0, Number(ctx.config.recoveryProfitBuffer != null ? ctx.config.recoveryProfitBuffer : 1) || 0);
+
+  // No accumulated losses → use base stake
+  if (accLosses <= 0.005) {
+    return {
+      stake: baseStake,
+      exact: false,
+      reason: `base stake $${baseStake.toFixed(2)} (no accumulated losses)`,
+    };
+  }
+
+  // Resolve payout: observed (per-barrier) > assumed table
+  const key = barrierKey(side, barrier);
+  const observed = Number(a.lastKnownPayouts && a.lastKnownPayouts[key]);
+  let payout, source;
+  if (Number.isFinite(observed) && observed > 1.01 && observed < 20) {
+    payout = observed;
+    source = 'observed';
+  } else {
+    payout = getAssumedPayout(side, barrier);
+    source = 'assumed';
+  }
+
+  // Exact recovery: stake × (payout - 1) = losses + buffer
+  const ratio = Math.max(1.01, payout);
+  const neededRaw = (accLosses + buffer) / (ratio - 1);
+  const needed = Math.round(neededRaw * 100) / 100;
+
+  // Cap at recoveryMaxStake, or maxStake when recoveryMaxStake is 0/unset
+  const capConfigured = Number(ctx.config.recoveryMaxStake);
+  const maxStake = (Number.isFinite(capConfigured) && capConfigured > 0)
+    ? capConfigured
+    : (Number(ctx.config.maxStake) > 0 ? Number(ctx.config.maxStake) : 50);
+
+  const capped = Math.min(needed, maxStake);
+  const isCapped = needed > maxStake + 0.005;
+  const finalStake = Math.max(0.35, Math.round(capped * 100) / 100);
+
+  const capTag = isCapped
+    ? ` · CAPPED at $${maxStake.toFixed(2)} (full recovery needs $${needed.toFixed(2)})`
+    : '';
+  const reason =
+    `recover $${accLosses.toFixed(2)} + buffer $${buffer.toFixed(2)} = ` +
+    `$${(accLosses + buffer).toFixed(2)} target · payout ${ratio.toFixed(2)} (${source}) ` +
+    `→ stake $${finalStake.toFixed(2)}${capTag}`;
+
+  return {
+    stake: finalStake,
+    exact: !isCapped,
+    payout,
+    payoutSource: source,
+    needed,
+    capped: isCapped,
+    reason,
+  };
+}
 
 function ensureSequenceState(ctx, initialStep) {
   const a = ctx.adaptiveState;
@@ -622,6 +737,11 @@ function ensureSequenceState(ctx, initialStep) {
     a.lastSeenClosed = Number(ctx.stats && ctx.stats.closedTrades) || 0;
     a.lastSeenWins = Number(ctx.stats && ctx.stats.wins) || 0;
     a.lastSeenLosses = Number(ctx.stats && ctx.stats.losses) || 0;
+    a.lastSeenPnl = Number(ctx.stats && ctx.stats.pnl) || 0;
+    a.lastRequestedStake = 0;
+    a.lastRequestedBarrierKey = null;
+    a.accumulatedLosses = 0;
+    a.lastKnownPayouts = {};
   }
   return a;
 }
@@ -636,16 +756,50 @@ function evaluateSequenceBot(ctx, botDef) {
   const stats = ctx.stats || {};
   const a = ensureSequenceState(ctx, botDef.initialStep);
 
-  // ── Detect trade close → advance step ──
   const closed = Number(stats.closedTrades) || 0;
-  if (closed > a.lastSeenClosed) {
-    const dW = (Number(stats.wins) || 0) - a.lastSeenWins;
-    const dL = (Number(stats.losses) || 0) - a.lastSeenLosses;
-    const lastResult = dW > dL ? 'WIN' : (dL > dW ? 'LOSS' : null);
-    botDef.advance(a, lastResult);
+  const wins = Number(stats.wins) || 0;
+  const losses = Number(stats.losses) || 0;
+  const pnl = Number(stats.pnl) || 0;
+
+  // ── Handle stats reset (e.g. user clicked Reset while bot running) ──
+  if (closed < a.lastSeenClosed) {
     a.lastSeenClosed = closed;
-    a.lastSeenWins = Number(stats.wins) || 0;
-    a.lastSeenLosses = Number(stats.losses) || 0;
+    a.lastSeenWins = wins;
+    a.lastSeenLosses = losses;
+    a.lastSeenPnl = pnl;
+    a.accumulatedLosses = 0;
+    // lastKnownPayouts kept — still valid observations
+  }
+
+  // ── Detect trade close → calibrate payout + accumulate loss + advance ──
+  if (closed > a.lastSeenClosed) {
+    const dW = wins - a.lastSeenWins;
+    const dL = losses - a.lastSeenLosses;
+    const dPnl = pnl - a.lastSeenPnl;
+    const lastResult = dW > dL ? 'WIN' : (dL > dW ? 'LOSS' : null);
+
+    // (1) Calibrate payout from a WIN — payout = 1 + realizedProfit / requestedStake
+    if (lastResult === 'WIN' && a.lastRequestedStake > 0 && a.lastRequestedBarrierKey && dPnl > 0) {
+      const computedPayout = 1 + (dPnl / a.lastRequestedStake);
+      if (computedPayout > 1.01 && computedPayout < 20) {
+        a.lastKnownPayouts[a.lastRequestedBarrierKey] = Number(computedPayout.toFixed(4));
+      }
+    }
+
+    // (2) Update accumulator
+    if (lastResult === 'LOSS') {
+      a.accumulatedLosses = (Number(a.accumulatedLosses) || 0) + Math.abs(dPnl);
+    } else if (lastResult === 'WIN') {
+      a.accumulatedLosses = 0;
+    }
+
+    // (3) Advance sequence
+    botDef.advance(a, lastResult);
+
+    a.lastSeenClosed = closed;
+    a.lastSeenWins = wins;
+    a.lastSeenLosses = losses;
+    a.lastSeenPnl = pnl;
   }
 
   // ── Defensive: entries > closed means a trade is open or unsettled.
@@ -657,15 +811,22 @@ function evaluateSequenceBot(ctx, botDef) {
   const step = botDef.current(a);
   const contractType = step.side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
 
+  // [FIX-SEQUENCE-EXACT-RECOVERY] Compute escalating stake
+  const stakeResult = computeRecoveryStake(step.side, step.barrier, ctx, a);
+
+  // Remember what we requested (used for payout calibration on next win)
+  a.lastRequestedStake = stakeResult.stake;
+  a.lastRequestedBarrierKey = barrierKey(step.side, step.barrier);
+
   return {
     action: 'ENTER',
     direction: contractType,
-    reasons: [step.label],
+    reasons: [`${step.label} · ${stakeResult.reason}`],
     tradeParams: {
       symbol: ctx.config.symbol,
       contractType,
       barrier: step.barrier,
-      stake: ctx.config.stake,
+      stake: stakeResult.stake,
       duration: ctx.config.durationTicks,
       durationUnit: 't',
       contractClass: 'digit',
@@ -686,6 +847,14 @@ function makeSequenceBot(id, name, description, botDef) {
       symbol: '1HZ100V',
       stake: 1,
       durationTicks: 1,
+
+      // ── [FIX-SEQUENCE-EXACT-RECOVERY] Recovery escalation ──
+      // On each loss, the next trade's stake grows so that a single WIN
+      // fully recovers ALL accumulated losses + profit_buffer.
+      //   stake = (accumulated_losses + profit_buffer) / (payout - 1)
+      // Resets to `stake` after any WIN.
+      recoveryProfitBuffer: 1,   // $ profit on top of recovered losses
+      recoveryMaxStake: 0,       // 0 = fall back to `maxStake` from RISK_DEFAULTS
 
       // ── Safety: no loss-based auto-stop (user controls this manually) ──
       stopAfterLosses: 0,
@@ -829,19 +998,19 @@ const BOTS = {
   sequence_over3_under6_double: makeSequenceBot(
     'sequence_over3_under6_double',
     '58 · OVER 3 – UNDER 6 – UNDER 6 Double Trader',
-    'Fixed 3-trade sequence: OVER 3 → UNDER 6 → UNDER 6, looping forever. Outcomes ignored — this bot does not adapt. Designed for manual sessions where you\'ve already decided to trade. No shadow, no flip, no compound, no threshold-switch recovery. 1-tick expiry default.',
+    'Fixed 3-trade sequence: OVER 3 → UNDER 6 → UNDER 6, looping forever. Outcomes ignored for sequence advancement — this bot does not adapt its step order. Stake escalates on losses via exact recovery math (see recoveryProfitBuffer). No shadow, no flip, no compound, no threshold-switch recovery. 1-tick expiry default.',
     BOT_58_SEQ
   ),
   sequence_over1_under8_recover_over3: makeSequenceBot(
     'sequence_over1_under8_recover_over3',
     '59 · OVER 1 – UNDER 8 – Recover OVER 3 Trader',
-    'Alternates PRIMARY between OVER 1 and UNDER 8 on each win. Any primary loss triggers the OVER 3 recovery trade. Recovery win → back to OVER 1. Recovery loss → retry OVER 3. No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
+    'Alternates PRIMARY between OVER 1 and UNDER 8 on each win. Any primary loss triggers the OVER 3 recovery trade. Recovery win → back to OVER 1. Recovery loss → retry OVER 3 at a larger stake (exact recovery math). No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
     BOT_59_SEQ
   ),
   sequence_over2_over3_under6: makeSequenceBot(
     'sequence_over2_over3_under6',
     '60 · OVER 2 – OVER 3 – Switch to UNDER 6 Trader',
-    'Staged escalation bot. Starts OVER 2. Consecutive losses escalate: OVER 2 → OVER 3 → UNDER 6. Any win resets to OVER 2. UNDER 6 (final stage) resolves to OVER 2 regardless of outcome. No analysis, no adaptive logic, no shadow, no compound, no threshold-switch recovery. 1-tick expiry default.',
+    'Staged escalation bot. Starts OVER 2. Consecutive losses escalate: OVER 2 → OVER 3 → UNDER 6, with each stage using exact recovery stake math. Any win resets to OVER 2 at base stake. UNDER 6 (final stage) resolves to OVER 2 regardless of outcome. No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
     BOT_60_SEQ
   ),
 };
