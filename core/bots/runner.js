@@ -25,12 +25,11 @@ function toCents(n) {
   return Math.round(Number(n) * 100);
 }
 
-// Convert a contract's { duration, unit } to an expected lifetime in ms.
 function durationToMs(duration, unit) {
   const d = Number(duration);
   if (!Number.isFinite(d) || d <= 0) return null;
   const u = unit || 't';
-  if (u === 't') return d * 2000;      // 2s per tick (Deriv default)
+  if (u === 't') return d * 2000;
   if (u === 's') return d * 1000;
   if (u === 'm') return d * 60_000;
   if (u === 'h') return d * 3_600_000;
@@ -69,9 +68,6 @@ const POST_CLOSE_BUFFER_MS = 1_000;
 
 const POSITIONS_CACHE_TTL_MS = 1_500;
 
-// [FIX-PENDING-CONTRACTS] Grace period after expected settlement for the
-// close event to arrive. Deriv removes the contract from open-trades
-// BEFORE firing trade.closed — this window is what let the bot fire twice.
 const PENDING_SETTLEMENT_GRACE_MS = 30_000;
 const PENDING_HARD_PRUNE_MS       = 90_000;
 
@@ -134,9 +130,6 @@ class BotRunner extends EventEmitter {
     const finalConfig = Object.assign({}, bot.defaultConfig, config || {});
     const symbol = normalizeSymbol(finalConfig.symbol);
 
-    // [FEATURE-RECOVERY] Mutual exclusion: recovery and compound both
-    // override stake on win/loss. Running them together produces chaotic
-    // behaviour — refuse to start.
     if (finalConfig.recoveryEnabled && finalConfig.compoundEnabled) {
       throw new Error(
         'Cannot enable recovery and compound stake simultaneously — both override stake on win/loss. Pick one.'
@@ -269,17 +262,6 @@ class BotRunner extends EventEmitter {
     };
   }
 
-  // [FEATURE-RECOVERY] Threshold-switch state machine.
-  //
-  // Reads config once at start; keeps a snapshot of base and alt parameters.
-  // The live `currentStake / currentBarrier / currentSide` are what
-  // evaluate() will read on the next cycle via ctx.recovery.
-  //
-  // For bots that only read `stake` (i.e. all existing synthetic bots),
-  // recovery still works as a stake escalator because _getEffectiveStake()
-  // prefers recovery.currentStake while inRecovery === true.
-  //
-  // Only threshold_switch_recovery's evaluate() actually changes barrier/side.
   _buildRecoveryState(config, bot) {
     if (!config.recoveryEnabled) return null;
     if ((config.recoveryMode || 'threshold_switch') !== 'threshold_switch') return null;
@@ -313,24 +295,12 @@ class BotRunner extends EventEmitter {
     };
   }
 
-  // [FEATURE-RECOVERY] Advances the state machine on trade close.
-  // Called from _onTradeClosed for non-shadow-phase trades only.
-  //
-  // Behaviour:
-  //   • in recovery + trade closes  → tradesInRecovery++, reset to base if >= maxTrades
-  //   • NOT in recovery + LOSS      → lossCount++, trigger recovery if >= threshold
-  //   • NOT in recovery + WIN       → lossCount = 0
-  //
-  // Recovery trade's own win/loss is IGNORED for trigger counting — after
-  // the recovery sequence completes, lossCount resets to 0 regardless of
-  // outcome. This matches the RTS DBot exactly.
   _applyThresholdSwitchAfterTrade(instance, run) {
     const r = instance.recovery;
     if (!r || !r.enabled) return;
     if (!run) return;
     if (run.shadowPhase) return;
 
-    // ── In recovery: count the recovery trade ──
     if (r.inRecovery) {
       r.tradesInRecovery++;
       if (r.tradesInRecovery >= r.maxTrades) {
@@ -361,7 +331,6 @@ class BotRunner extends EventEmitter {
       return;
     }
 
-    // ── Normal phase: track losses / reset on win ──
     if (run.result === 'LOSS') {
       r.lossCount++;
       if (r.lossCount >= r.threshold) {
@@ -399,10 +368,6 @@ class BotRunner extends EventEmitter {
     }
   }
 
-  // User config is authoritative:
-  //   wins > 0                                → GATED
-  //   wins = 0, shadowObservational = true    → OBSERVATIONAL
-  //   both off                                → OFF (default for all bots)
   _shadowModeForConfig(config, bot) {
     if (!bot || bot.assetClass !== 'synthetic_binary') return 'off';
     if (config._edgeTest) return 'off';
@@ -560,9 +525,6 @@ class BotRunner extends EventEmitter {
     if (broker && broker._portfolioCache) broker._portfolioCache.at = 0;
   }
 
-  // ─────────────────────────────────────────────────────────────
-  //  [FIX-PENDING-CONTRACTS]
-  // ─────────────────────────────────────────────────────────────
   _registerPendingContract(instance, info) {
     if (!instance._pendingContracts) instance._pendingContracts = new Map();
     const durationMs = durationToMs(info.duration, info.durationUnit) || 10_000;
@@ -606,8 +568,6 @@ class BotRunner extends EventEmitter {
   }
 
   _getEffectiveStake(instance, tradeParams) {
-    // [FEATURE-RECOVERY] Recovery overrides everything while active —
-    // it's a deliberate, temporary stake escalation on the alt parameters.
     if (instance.recovery && instance.recovery.enabled && instance.recovery.inRecovery) {
       return round2(instance.recovery.currentStake);
     }
@@ -775,7 +735,6 @@ class BotRunner extends EventEmitter {
     }
   }
 
-  // Shadow reconstruction methods — kept as no-ops for safety, unchanged.
   _resolvePendingShadows(instance) {
     if (!instance.shadow || instance.shadow.mode !== 'gated') return;
     if (instance.shadow.pending.length === 0) return;
@@ -1114,9 +1073,6 @@ class BotRunner extends EventEmitter {
       const timeframe = instance.config.timeframe || 'M5';
       const ctx = { config: instance.config, stats: instance.stats };
 
-      // [FEATURE-RECOVERY] Expose the recovery state machine to evaluate().
-      // Bots that don't read it simply ignore the field. Bots that do
-      // (threshold_switch_recovery) use it to pick barrier/side/stake.
       if (instance.recovery && instance.recovery.enabled) {
         ctx.recovery = instance.recovery;
       } else {
@@ -1124,10 +1080,6 @@ class BotRunner extends EventEmitter {
       }
 
       // [FEATURE-ADAPTIVE] Expose per-instance persistent state to evaluate().
-      // The 9 new Adaptive Over/Under bots use this to hold their observation
-      // phase, derived entry rules, and internal recovery state across cycles.
-      // Keyed on the instance (not ctx) because ctx is rebuilt fresh every
-      // cycle — only instance._adaptiveState survives between evaluate() calls.
       if (!instance._adaptiveState) instance._adaptiveState = {};
       ctx.adaptiveState = instance._adaptiveState;
 
@@ -1197,9 +1149,15 @@ class BotRunner extends EventEmitter {
             }
           } else if (tickAge > SLOW_FEED_WARN_MS) {
             instance.lastReason = `Slow feed (${Math.floor(tickAge / 1000)}s since last tick)`;
-          } else {
-            instance.lastReason = `No new tick (${tickAge}ms ago)`;
           }
+          // [FIX-NO-TICK-NOISE] — removed the final `else` that set
+          // `No new tick (Xms ago)` every cycle between ticks. R100 ticks
+          // every ~2s while the bot cycles every 1s, so that message fired
+          // roughly every other cycle with a slightly different ms value —
+          // producing UI spam that looks like an error. A fresh tick with an
+          // unchanged sampleSize is NORMAL polling behaviour, not an error.
+          // The stall (>30s) and slow-feed (>10s) branches above still fire
+          // correctly, so genuine feed problems are still surfaced.
           return;
         }
       }
@@ -1455,9 +1413,6 @@ class BotRunner extends EventEmitter {
       gateAtEntry: null, originalGate: null, gateTightenCount: 0,
     };
 
-    // [FEATURE-RECOVERY] Capture recovery phase at the moment of entry.
-    // We snapshot BEFORE the trade closes so the run receipt records
-    // "was this trade part of a recovery sequence?" correctly.
     const recoverySnapshot = {
       recoveryEnabled: !!(instance.recovery && instance.recovery.enabled),
       recoveryPhase: !!(instance.recovery && instance.recovery.enabled && instance.recovery.inRecovery),
@@ -1797,7 +1752,6 @@ class BotRunner extends EventEmitter {
           this._applyCompoundAfterWin(instance, run);
           this._adaptGateAfterReal(instance, run.result);
           this._applyObservationalShadow(instance, run);
-          // [FEATURE-RECOVERY] Advance the threshold-switch state machine.
           this._applyThresholdSwitchAfterTrade(instance, run);
         }
 
