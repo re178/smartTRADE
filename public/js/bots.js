@@ -38,6 +38,19 @@
 // [FIX-ADAPTIVE-CONFIGURABLE] The 6 new adaptive tuning fields are added
 //   to ADAPTIVE_FIELDS so they render in the Adaptive section (not the
 //   main fields section), each with sensible min/max hints.
+//
+// [FEATURE-SYMBOL-DROPDOWN] The `symbol` field now renders as a proper
+//   <select> grouped by asset class instead of a free-text input. An
+//   "Other…" option reveals a text input for custom symbols. Both paths
+//   submit under the same `symbol` field so the backend is untouched.
+//
+// [FEATURE-TP-CONGRATS] Tracks instances between polls. When a bot
+//   disappears from the running list, the frontend verifies whether it
+//   was a TP/SL auto-stop by summing the bot's recent runs filtered by
+//   instanceId (runs persist in Mongo, unlike in-memory stats). Shows a
+//   celebration modal on TP hit (chime + green) and a warning modal on
+//   SL hit (red). Also intercepts botAutoStopped events if live.js
+//   forwards the payload — polling is the fallback.
 
 'use strict';
 
@@ -82,6 +95,28 @@
 
   const TICK_PRESETS = [1, 2, 3, 5, 10];
 
+  // [FEATURE-SYMBOL-DROPDOWN] Preset symbol catalogue, grouped by family.
+  const SYMBOL_GROUPS = [
+    { label: 'Volatility 1s', symbols: ['1HZ10V', '1HZ25V', '1HZ50V', '1HZ75V', '1HZ100V', '1HZ150V', '1HZ250V'] },
+    { label: 'Volatility (2s)', symbols: ['R_10', 'R_25', 'R_50', 'R_75', 'R_100'] },
+    { label: 'Jump indices', symbols: ['JD10', 'JD25', 'JD50', 'JD75', 'JD100'] },
+    { label: 'Forex majors', symbols: ['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'NZDUSD'] },
+    { label: 'Forex crosses', symbols: [
+      'EURGBP', 'EURJPY', 'EURAUD', 'EURCHF', 'EURCAD', 'EURNZD',
+      'GBPJPY', 'GBPAUD', 'GBPCAD', 'GBPCHF', 'GBPNZD',
+      'AUDJPY', 'AUDCAD', 'AUDCHF', 'AUDNZD',
+      'NZDJPY', 'NZDCAD', 'NZDCHF',
+      'CADJPY', 'CADCHF', 'CHFJPY',
+    ] },
+    { label: 'Metals', symbols: ['XAUUSD', 'XAGUSD'] },
+    { label: 'Crypto', symbols: ['BTCUSD', 'ETHUSD'] },
+    { label: 'Step indices', symbols: ['STPRNG', 'STPRNG100'] },
+  ];
+
+  // [FEATURE-TP-CONGRATS] Last-known state of every instance, so when a
+  // bot disappears from /api/bots/running we can figure out why (TP/SL/manual).
+  const _lastKnownInstances = new Map();
+
   // ============================================================
   // 1. FETCHERS
   // ============================================================
@@ -107,8 +142,22 @@
     try {
       const res = await fetch('/api/bots/running');
       if (!res.ok) return;
-      _running = await res.json();
-      if (!Array.isArray(_running)) _running = [];
+      const newRunning = await res.json();
+      const list = Array.isArray(newRunning) ? newRunning : [];
+
+      // [FEATURE-TP-CONGRATS] Detect instances that disappeared.
+      const newIds = new Set(list.map(i => i.instanceId));
+      for (const [id, prev] of Array.from(_lastKnownInstances.entries())) {
+        if (!newIds.has(id)) {
+          _lastKnownInstances.delete(id);
+          handleInstanceStopped(prev).catch(() => {});
+        }
+      }
+      for (const inst of list) {
+        _lastKnownInstances.set(inst.instanceId, inst);
+      }
+
+      _running = list;
       renderRunningBots();
       const el = document.getElementById('runningBotCount');
       if (el) el.textContent = _running.length;
@@ -182,6 +231,8 @@
   function buildField(key, val, extras) {
     // [FEATURE-TICKS-UI] Special renderer for durationTicks
     if (key === 'durationTicks') return buildTicksField(val);
+    // [FEATURE-SYMBOL-DROPDOWN] Special renderer for symbol
+    if (key === 'symbol') return buildSymbolField(val, extras);
 
     const extrasAttr = extras
       ? Object.entries(extras).map(([k, v]) => `${k}="${v}"`).join(' ')
@@ -211,7 +262,6 @@
   // [FEATURE-TICKS-UI] Button-group widget, submits under name="durationTicks"
   function buildTicksField(val) {
     const cur = Number(val) || 5;
-    const isPreset = TICK_PRESETS.indexOf(cur) >= 0;
     const buttons = TICK_PRESETS.map(t => {
       const active = t === cur ? 'btn-primary' : 'btn-outline-primary';
       return `<button type="button" class="btn btn-sm ${active}" data-ticks-value="${t}">${t}t</button>`;
@@ -226,6 +276,46 @@
                min="1" max="3600" step="1" value="${cur}" style="max-width:80px;"
                title="Custom tick duration">
         <span class="small text-muted">t</span>
+      </div>
+    </div>`;
+  }
+
+  // [FEATURE-SYMBOL-DROPDOWN] Grouped <select> + "Other…" escape hatch.
+  function buildSymbolField(val) {
+    const current = String(val || '');
+    const allPresets = SYMBOL_GROUPS.reduce((acc, g) => acc.concat(g.symbols), []);
+    const isPreset = allPresets.indexOf(current) >= 0;
+    const isOther = !isPreset && current !== '';
+
+    const optgroups = SYMBOL_GROUPS.map(g => {
+      const opts = g.symbols.map(s =>
+        `<option value="${s}" ${s === current ? 'selected' : ''}>${s}</option>`
+      ).join('');
+      return `<optgroup label="${g.label}">${opts}</optgroup>`;
+    }).join('');
+
+    const otherSelected = isOther ? 'selected' : '';
+
+    return `<div class="col-12 col-md-6">
+      <label class="form-label small text-muted mb-1">
+        <i class="fas fa-coins me-1"></i>Symbol
+      </label>
+      <div class="d-flex gap-2 align-items-center flex-wrap">
+        <select class="form-select form-select-sm" name="symbol"
+                id="botfield_symbol_select" style="flex:1; min-width:160px;">
+          ${optgroups}
+          <option value="__OTHER__" ${otherSelected}>Other (custom)…</option>
+        </select>
+        <input class="form-control form-control-sm"
+               name="_customSymbol"
+               id="botfield_symbol_custom"
+               type="text"
+               placeholder="e.g. R_50"
+               value="${isOther ? current : ''}"
+               style="max-width:160px; ${isOther ? '' : 'display:none;'}" />
+      </div>
+      <div class="small text-muted mt-1" style="font-size:0.7rem;">
+        Pick from the list, or choose <em>Other</em> to type a custom symbol
       </div>
     </div>`;
   }
@@ -262,13 +352,20 @@
 
       let html = '';
 
-      // ── Ticks widget first (most prominent) ──
+      // ── [FEATURE-SYMBOL-DROPDOWN] Symbol first (most prominent) ──
+      const symbolEntry = mainEntries.find(([k]) => k === 'symbol');
+      if (symbolEntry) {
+        html += buildField('symbol', symbolEntry[1]);
+      }
+      const otherMainEntries = mainEntries.filter(([k]) => k !== 'symbol');
+
+      // ── Ticks widget (next most prominent) ──
       if (ticksEntries.length > 0) {
         html += ticksEntries.map(([key, val]) => buildField(key, val)).join('');
       }
 
-      // ── Main fields ──
-      html += mainEntries.map(([key, val]) => buildField(key, val)).join('');
+      // ── Other main fields ──
+      html += otherMainEntries.map(([key, val]) => buildField(key, val)).join('');
 
       // ── Recovery group ──
       if (recoveryEntries.length > 0) {
@@ -284,7 +381,6 @@
           </div>
         </div>`;
 
-        // recoveryEnabled checkbox first
         const enabledEntry = recoveryEntries.find(([k]) => k === 'recoveryEnabled');
         const subEntries = recoveryEntries.filter(([k]) => k !== 'recoveryEnabled');
         const enabledVal = enabledEntry ? enabledEntry[1] : false;
@@ -312,7 +408,7 @@
         </div>`;
       }
 
-      // ── [FEATURE-ADAPTIVE-UI] Adaptive Observation Cycle group ──
+      // ── Adaptive group ──
       if (adaptiveEntries.length > 0) {
         html += `<div class="col-12 mt-3 mb-1">
           <hr class="mt-1 mb-2"/>
@@ -449,7 +545,6 @@
               btn.classList.add('btn-primary');
             });
           });
-          // sync active state when user types a custom value
           tickInput.addEventListener('input', () => {
             const v = Number(tickInput.value);
             btnGroup.querySelectorAll('button[data-ticks-value]').forEach(b => {
@@ -475,9 +570,20 @@
         }
       }
 
-      // [FEATURE-ADAPTIVE-UI] No toggle for adaptive sub-fields — all are
-      // always visible because adaptiveDefaultStreakThreshold is used in
-      // both ON and OFF modes.
+      // ── [FEATURE-SYMBOL-DROPDOWN] Wire symbol dropdown ↔ custom input ──
+      const symbolSelect = fields.querySelector('select[name="symbol"]');
+      const symbolCustom = fields.querySelector('input[name="_customSymbol"]');
+      if (symbolSelect && symbolCustom) {
+        symbolSelect.addEventListener('change', () => {
+          if (symbolSelect.value === '__OTHER__') {
+            symbolCustom.style.display = '';
+            if (!symbolCustom.value) symbolCustom.focus();
+          } else {
+            symbolCustom.style.display = 'none';
+            // preserve custom value in case they toggle back
+          }
+        });
+      }
     }
 
     if (form) { form.style.display = 'block'; form.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
@@ -535,8 +641,7 @@
       const detail = `<div class="small text-muted mt-1" style="font-size:0.72rem;">
         <i class="fas fa-user-secret me-1"></i>Observational · ${stats.wins}W/${stats.losses}L shadows (${(stats.winRate * 100).toFixed(0)}%)
       </div>`;
-      const seq = renderSequence(shadow.sequence);
-      return { badge, detail, sequence: seq, progress: '' };
+      return { badge, detail, sequence: renderSequence(shadow.sequence), progress: '' };
     }
 
     const gateMet = gate > 0 && wins >= gate;
@@ -555,8 +660,7 @@
       const detail = `<div class="small text-success mt-1" style="font-size:0.72rem;">
         <i class="fas fa-check-circle me-1"></i>${wins}/${gate} shadow wins · next fire <strong>REAL $${realStake.toFixed(2)}</strong>
       </div>`;
-      const progress = renderProgressBar(wins, gate, true);
-      return { badge, detail, sequence: renderSequence(shadow.sequence), progress };
+      return { badge, detail, sequence: renderSequence(shadow.sequence), progress: renderProgressBar(wins, gate, true) };
     }
 
     const badge = `<span class="badge bg-warning text-dark ms-1" title="Accumulating shadow-phase wins">SHADOW ${wins}/${gate}</span>`;
@@ -564,8 +668,7 @@
       <i class="fas fa-user-secret me-1"></i>Shadow phase · <strong>${wins}/${gate}</strong> wins · next fire <strong>$${shadowStake.toFixed(2)}</strong>
       ${stats.total > 0 ? ` · ${stats.wins}W/${stats.losses}L total` : ''}
     </div>`;
-    const progress = renderProgressBar(wins, gate, false);
-    return { badge, detail, sequence: renderSequence(shadow.sequence), progress };
+    return { badge, detail, sequence: renderSequence(shadow.sequence), progress: renderProgressBar(wins, gate, false) };
   }
 
   function renderSequence(sequence) {
@@ -606,7 +709,6 @@
       ? `stake <strong>$${base.toFixed(2)} → $${cur.toFixed(2)}</strong>`
       : `stake <strong>$${cur.toFixed(2)}</strong>`;
     const winsPart = resetAfter > 0 ? `${wins}/${resetAfter} wins` : `${wins}W`;
-
     const countParts = [];
     if (grows > 0) countParts.push(`${grows}↑`);
     if (resets > 0) countParts.push(`${resets}↺`);
@@ -904,6 +1006,134 @@
     </table>`;
   }
 
+  // ─────────────────────────────────────────────────────────────
+  // [FEATURE-TP-CONGRATS] Stop detection + modal
+  // ─────────────────────────────────────────────────────────────
+  async function handleInstanceStopped(lastKnown) {
+    if (!lastKnown) return;
+    const cfg = lastKnown.config || {};
+    const stats = lastKnown.stats || {};
+    const tp = Number(cfg.botTakeProfit) || 0;
+    const sl = Math.abs(Number(cfg.botStopLoss) || 0);
+    const lastPnl = Number(stats.pnl) || 0;
+
+    // Fast path: last-known PnL already at/over threshold
+    if (tp > 0 && lastPnl >= tp - 0.01) {
+      showCongratulationsModal(lastKnown, 'TP', lastPnl);
+      return;
+    }
+    if (sl > 0 && lastPnl <= -sl + 0.01) {
+      showCongratulationsModal(lastKnown, 'SL', lastPnl);
+      return;
+    }
+
+    // Slow path: last-known PnL might be stale (final trade closed after poll).
+    // Reconstruct via BotRun documents, filtered by instanceId.
+    if (!lastKnown.botId || !lastKnown.instanceId) return;
+    try {
+      const res = await fetch(`/api/bots/${lastKnown.botId}/runs?limit=200`);
+      if (!res.ok) return;
+      const runs = await res.json();
+      if (!Array.isArray(runs)) return;
+      const instanceRuns = runs.filter(r => r.instanceId === lastKnown.instanceId);
+      if (instanceRuns.length === 0) return;
+      const finalPnl = instanceRuns.reduce((sum, r) => sum + (Number(r.pnl) || 0), 0);
+
+      if (tp > 0 && finalPnl >= tp - 0.01) {
+        showCongratulationsModal(lastKnown, 'TP', finalPnl);
+      } else if (sl > 0 && finalPnl <= -sl + 0.01) {
+        showCongratulationsModal(lastKnown, 'SL', finalPnl);
+      }
+    } catch (_) {}
+  }
+
+  function showCongratulationsModal(instance, kind, pnl) {
+    const name = instance?.name || instance?.botId || 'Bot';
+    const symbol = instance?.symbol || '';
+    const stake = Number(instance?.config?.stake) || 0;
+    const tpTarget = Number(instance?.config?.botTakeProfit) || 0;
+    const slTarget = Math.abs(Number(instance?.config?.botStopLoss) || 0);
+
+    let title, color, message, extraLine;
+    if (kind === 'TP') {
+      title = '🎉 CONGRATULATIONS — TAKE PROFIT HIT!';
+      color = '#10b981';
+      message = `Bot <strong>${name}</strong> just hit its take-profit target and auto-stopped.`;
+      extraLine = `<div style="font-size:2rem; font-weight:800; color:${color}; margin:12px 0;">
+        +$${Number(pnl).toFixed(2)}
+      </div>
+      <div class="small text-muted">Target was +$${tpTarget.toFixed(2)}</div>`;
+    } else if (kind === 'SL') {
+      title = '⚠️ Stop Loss Hit';
+      color = '#ef4444';
+      message = `Bot <strong>${name}</strong> hit its stop-loss and auto-stopped.`;
+      extraLine = `<div style="font-size:2rem; font-weight:800; color:${color}; margin:12px 0;">
+        $${Number(pnl).toFixed(2)}
+      </div>
+      <div class="small text-muted">Limit was -$${slTarget.toFixed(2)}</div>`;
+    } else {
+      return;
+    }
+
+    const existing = document.getElementById('botCongratulationsModal');
+    if (existing) existing.remove();
+
+    const modal = document.createElement('div');
+    modal.id = 'botCongratulationsModal';
+    modal.style.cssText = 'position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.55); z-index:99999; display:flex; align-items:center; justify-content:center; animation:cgbFadeIn 0.25s ease-out;';
+
+    modal.innerHTML = `
+      <style>
+        @keyframes cgbFadeIn { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes cgbPopIn { 0% { transform: scale(0.8); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
+      </style>
+      <div style="background:#fff; border-radius:16px; max-width:440px; width:90%; padding:28px 24px; text-align:center; box-shadow:0 20px 60px rgba(0,0,0,0.3); animation:cgbPopIn 0.3s cubic-bezier(0.34,1.56,0.64,1);">
+        <div style="width:72px; height:72px; margin:0 auto 12px; background:${color}22; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:2.4rem;">
+          ${kind === 'TP' ? '🎉' : '⚠️'}
+        </div>
+        <h4 style="margin:0 0 8px; font-size:1.1rem; font-weight:800; color:#212529;">${title}</h4>
+        <div class="small text-muted mb-2" style="font-size:0.85rem;">${message}</div>
+        ${extraLine}
+        <div class="small text-muted" style="font-size:0.72rem; margin-bottom:16px;">
+          ${symbol ? `Symbol: <strong>${symbol}</strong>` : ''}${stake > 0 ? ` · Stake: $${stake.toFixed(2)}` : ''}
+        </div>
+        <button id="botCongratulationsClose" style="background:${color}; color:#fff; border:none; padding:10px 24px; border-radius:8px; font-weight:700; font-size:0.9rem; cursor:pointer;">
+          Got it
+        </button>
+      </div>
+    `;
+
+    document.body.appendChild(modal);
+
+    const close = () => modal.remove();
+    modal.querySelector('#botCongratulationsClose').addEventListener('click', close);
+    modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+    setTimeout(() => { if (modal.parentNode) modal.remove(); }, 15000);
+
+    // Chime on TP hit
+    try {
+      if (kind === 'TP') {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const actx = new AudioCtx();
+          [523.25, 659.25, 783.99].forEach((freq, i) => {
+            const o = actx.createOscillator();
+            const g = actx.createGain();
+            o.connect(g); g.connect(actx.destination);
+            o.frequency.value = freq;
+            o.type = 'sine';
+            const t = actx.currentTime + i * 0.12;
+            g.gain.setValueAtTime(0, t);
+            g.gain.linearRampToValueAtTime(0.12, t + 0.05);
+            g.gain.linearRampToValueAtTime(0, t + 0.3);
+            o.start(t);
+            o.stop(t + 0.35);
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
   // ============================================================
   // 3. ACTIONS
   // ============================================================
@@ -913,8 +1143,23 @@
     const form = document.getElementById('botConfigForm');
     const config = {};
 
-    form.querySelectorAll('input[name]').forEach(f => {
+    const customSymInput = form.querySelector('input[name="_customSymbol"]');
+    const symbolSelect = form.querySelector('select[name="symbol"]');
+
+    // [FEATURE-SYMBOL-DROPDOWN] Resolve symbol first (dropdown vs custom)
+    if (symbolSelect) {
+      if (symbolSelect.value === '__OTHER__') {
+        const customVal = (customSymInput?.value || '').trim();
+        config.symbol = customVal || _selectedBot.defaultConfig.symbol;
+      } else {
+        config.symbol = symbolSelect.value;
+      }
+    }
+
+    form.querySelectorAll('input[name], select[name]').forEach(f => {
       const name = f.name;
+      if (name === 'symbol') return;              // handled above
+      if (name === '_customSymbol') return;       // handled above
       const type = f.type;
 
       if (type === 'checkbox') {
@@ -922,7 +1167,7 @@
         return;
       }
 
-      const raw = f.value.trim();
+      const raw = String(f.value).trim();
       if (raw === '') return;
       const n = Number(raw);
       config[name] = Number.isFinite(n) ? n : raw;
@@ -981,7 +1226,34 @@
   // 4. EVENT WIRING
   // ============================================================
 
-  window.onBotEvent = function () { fetchRunning(); fetchRuns(); };
+  // [FEATURE-TP-CONGRATS] If live.js forwards event payloads, we can react
+  // instantly to botAutoStopped. Otherwise the polling path in fetchRunning
+  // handles it. Both paths are idempotent (modal replaces any existing one).
+  window.onBotEvent = function (evt) {
+    try {
+      if (evt && typeof evt === 'object') {
+        const type = evt.type || evt.event || evt.name || '';
+        const reason = String(evt.reason || '');
+        if (/botAutoStopped|autoStop/i.test(type) && /take profit/i.test(reason)) {
+          const pnl = Number(evt.stats?.pnl) || 0;
+          showCongratulationsModal(
+            { name: evt.botId || 'Bot', botId: evt.botId, symbol: '', config: { botTakeProfit: 0, botStopLoss: 0, stake: 0 }, stats: evt.stats },
+            'TP',
+            pnl
+          );
+        } else if (/botAutoStopped|autoStop/i.test(type) && /stop loss/i.test(reason)) {
+          const pnl = Number(evt.stats?.pnl) || 0;
+          showCongratulationsModal(
+            { name: evt.botId || 'Bot', botId: evt.botId, symbol: '', config: { botTakeProfit: 0, botStopLoss: 0, stake: 0 }, stats: evt.stats },
+            'SL',
+            pnl
+          );
+        }
+      }
+    } catch (_) {}
+    fetchRunning();
+    fetchRuns();
+  };
 
   document.addEventListener('DOMContentLoaded', function () {
     fetchBots();
