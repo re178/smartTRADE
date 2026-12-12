@@ -36,6 +36,11 @@
 // Seeded from server recentDigits on first tick so warm-up is instant
 // whenever the server provides them. Falls back to server digitFreq
 // while the ring is below 10 samples.
+//
+// ─── [FEATURE-RED-CURSOR] ──────────────────────────────────────────
+// The live cursor is now RED so it never competes visually with the
+// green high-frequency ring. Trail dots inherit the same red at lower
+// opacity. Selection border (blue) is unchanged.
 
 'use strict';
 
@@ -103,6 +108,13 @@
   const HIGH_FREQ_TOP_N = 3;
   const HIGH_FREQ_MIN_WINDOW = 10;
   const HIGH_FREQ_SHADOW = '0 0 0 3px #86efac, 0 0 12px rgba(134, 239, 172, 0.55)';
+
+  // [FEATURE-RED-CURSOR] Cursor + trail colors (red, so no clash with the
+  // green high-frequency ring). Even/odd parity is no longer differentiated
+  // because the RED is now the dominant "where the tick landed" signal.
+  const CURSOR_COLOR = '#ef4444';
+  const CURSOR_SHADOW = '0 0 0 3px #fff, 0 0 14px rgba(239, 68, 68, 0.7)';
+  const TRAIL_COLOR = '#ef4444';
 
   let pollTimer = null, symbolPollTimer = null;
   function $(id) { return document.getElementById(id); }
@@ -902,7 +914,7 @@
               <div id="mtCursorTrack" style="position:relative; height:34px; margin-top:6px;">
                 <div style="position:absolute; top:14px; left:0; right:0; height:3px; background:linear-gradient(90deg,#e2e8f0,#cbd5e1,#e2e8f0); border-radius:2px;"></div>
                 <div id="mtCursorTrail" style="position:absolute; top:0; left:0; right:0; height:34px; pointer-events:none;"></div>
-                <div id="mtLiveCursor" style="position:absolute; top:1px; left:5%; width:32px; height:32px; background:#10b981; border-radius:50%; box-shadow:0 0 0 3px #fff, 0 0 14px rgba(16,185,129,0.55); display:flex; align-items:center; justify-content:center; color:#fff; font-weight:800; font-size:1rem; transform:translateX(-50%) scale(1); transition:left 0.22s cubic-bezier(0.34,1.56,0.64,1), transform 0.10s ease-out, opacity 0.3s; opacity:0; z-index:5; pointer-events:none;">
+                <div id="mtLiveCursor" style="position:absolute; top:1px; left:5%; width:32px; height:32px; background:${CURSOR_COLOR}; border-radius:50%; box-shadow:${CURSOR_SHADOW}; display:flex; align-items:center; justify-content:center; color:#fff; font-weight:800; font-size:1rem; transform:translateX(-50%) scale(1); transition:left 0.22s cubic-bezier(0.34,1.56,0.64,1), transform 0.10s ease-out, opacity 0.3s; opacity:0; z-index:5; pointer-events:none;">
                   <span id="mtLiveCursorDigit">·</span>
                 </div>
               </div>
@@ -1060,18 +1072,17 @@
     cursor.style.transform = 'translateX(-50%) scale(1.35)';
     setTimeout(() => { cursor.style.transform = 'translateX(-50%) scale(1)'; }, 110);
     const digitSpan = $('mtLiveCursorDigit'); if (digitSpan) digitSpan.textContent = String(digit);
-    if (digit % 2 === 0) {
-      cursor.style.background = '#10b981'; cursor.style.boxShadow = '0 0 0 3px #fff, 0 0 14px rgba(16,185,129,0.55)';
-    } else {
-      cursor.style.background = '#3b82f6'; cursor.style.boxShadow = '0 0 0 3px #fff, 0 0 14px rgba(59,130,246,0.55)';
-    }
+    // [FEATURE-RED-CURSOR] Single red — no parity alternation, so the cursor
+    // is unambiguously distinct from the green high-frequency ring.
+    cursor.style.background = CURSOR_COLOR;
+    cursor.style.boxShadow = CURSOR_SHADOW;
     S.lastCursorLeft = center;
   }
 
   function addTrailDot(leftPx) {
     const trail = $('mtCursorTrail'); if (!trail) return;
     const dot = document.createElement('div');
-    dot.style.cssText = `position:absolute; top:18px; left:${leftPx}px;width:9px; height:9px; background:#10b981; border-radius:50%;transform:translateX(-50%); opacity:0.65;transition:opacity 1.2s ease-out; pointer-events:none;`;
+    dot.style.cssText = `position:absolute; top:18px; left:${leftPx}px;width:9px; height:9px; background:${TRAIL_COLOR}; border-radius:50%;transform:translateX(-50%); opacity:0.55;transition:opacity 1.2s ease-out; pointer-events:none;`;
     trail.appendChild(dot);
     requestAnimationFrame(() => { dot.style.opacity = '0'; });
     setTimeout(() => dot.remove(), 1300);
