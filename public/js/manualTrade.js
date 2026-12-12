@@ -28,8 +28,8 @@
 //
 // ─── [FEATURE-HIGH-FREQ] ───────────────────────────────────────────
 // Rolling client-side digit window (10–1000 ticks, user-selected via
-// dropdown). Highlights the TOP 3 digits by frequency with a soft
-// light-green ring. The SAME window drives:
+// dropdown). Highlights THE single highest-frequency digit with a
+// soft light-green ring. The SAME window drives:
 //   • the % shown inside each digit card
 //   • the OVER/UNDER win% shown on the side buttons + EXECUTE button
 //   • the green-ring highlight
@@ -105,7 +105,8 @@
   // [FEATURE-HIGH-FREQ] tuning
   const HIGH_FREQ_PRESETS = [10, 25, 50, 100, 200, 500, 1000];
   const HIGH_FREQ_MAX = 1000;
-  const HIGH_FREQ_TOP_N = 3;
+  // Only the single highest-frequency digit is highlighted.
+  const HIGH_FREQ_TOP_N = 1;
   const HIGH_FREQ_MIN_WINDOW = 10;
   const HIGH_FREQ_SHADOW = '0 0 0 3px #86efac, 0 0 12px rgba(134, 239, 172, 0.55)';
 
@@ -198,6 +199,7 @@
     const set = new Set();
     if (!dist || !dist.pcts || dist.total < HIGH_FREQ_MIN_WINDOW) return set;
     const indexed = dist.pcts.map((p, d) => ({ d, p }));
+    // Sort by % desc; tie-break by lower digit (deterministic).
     indexed.sort((a, b) => b.p - a.p || a.d - b.d);
     for (let i = 0; i < HIGH_FREQ_TOP_N && i < indexed.length; i++) {
       if (indexed[i].p > 0) set.add(indexed[i].d);
@@ -906,7 +908,7 @@
                   ${HIGH_FREQ_PRESETS.map(nn => `<option value="${nn}" ${nn === S.highFreqSampleSize ? 'selected' : ''}>${nn}</option>`).join('')}
                 </select>
                 <span id="mtSampleFill" class="text-muted ms-1" style="font-size:0.7rem;"></span>
-                <span class="text-muted" style="font-size:0.7rem;">· <span style="color:#86efac; font-weight:700;">●</span> top ${HIGH_FREQ_TOP_N}</span>
+                <span class="text-muted" style="font-size:0.7rem;">· <span style="color:#86efac; font-weight:700;">●</span> top digit</span>
               </div>
             </div>
             <div style="position:relative;">
@@ -1044,7 +1046,7 @@
       if (isSelected) { border = '3px solid #1a73e8'; bg = '#e0f2fe'; }
       else { border = '1px solid #dee2e6'; bg = '#fff'; }
       r.card.style.border = border; r.card.style.background = bg;
-      // [FEATURE-HIGH-FREQ] soft green ring for top-N digits
+      // [FEATURE-HIGH-FREQ] soft green ring for the single top digit
       r.card.style.boxShadow = isHigh ? HIGH_FREQ_SHADOW : '';
       r.num.style.color = isSelected ? '#1a73e8' : '#212529';
       r.pctEl.textContent = dp.toFixed(1) + '%';
@@ -1099,7 +1101,7 @@
     setTimeout(() => {
       card.style.transition = 'border 0.12s, background 0.12s, box-shadow 0.4s, transform 0.4s';
       card.style.transform = 'scale(1)';
-      // Fade to the correct final state (green ring if high-freq, else none)
+      // Fade to the correct final state (green ring if top digit, else none)
       card.style.boxShadow = isHigh ? HIGH_FREQ_SHADOW : '';
     }, 50);
   }
