@@ -1531,6 +1531,24 @@ class BotRunner extends EventEmitter {
       }
 
       instance.stats.entries++;
+
+      // [FIX-SEQUENCE-EXACT-PAYOUT] Bridge realized payout into adaptive state
+      // so sequence bots can use the EXACT Deriv payout from the very first
+      // fire, instead of waiting for an observed win to calibrate it.
+      // Safe for all contract classes: only acts on DIGITOVER/DIGITUNDER,
+      // and only when result.raw.payout is present (which the Derivi buy
+      // response always includes for digit contracts).
+      if (result && result.raw && result.raw.payout != null && instance._adaptiveState) {
+        const ct = String(tradeParams.contractType || '');
+        let key = null;
+        if (ct === 'DIGITOVER' && tradeParams.barrier != null) key = `OVER_${Number(tradeParams.barrier)}`;
+        else if (ct === 'DIGITUNDER' && tradeParams.barrier != null) key = `UNDER_${Number(tradeParams.barrier)}`;
+        if (key && Number(result.raw.payout) > 1.01 && Number(result.raw.payout) < 20) {
+          if (!instance._adaptiveState.lastKnownPayouts) instance._adaptiveState.lastKnownPayouts = {};
+          instance._adaptiveState.lastKnownPayouts[key] = Number(result.raw.payout);
+        }
+      }
+
       instance._lastEntryTime = Date.now();
       instance.lastReason = isShadowPhase
         ? `SHADOW-PHASE TRADE PLACED ($${stakeCheck.stake})`
@@ -1590,6 +1608,21 @@ class BotRunner extends EventEmitter {
         if (recovered) {
           logger.warn(`[BotRunner] ${instance.botId}/${instance.instanceId}: RECOVERED contract ${recovered.id} — treating as SUCCESS.`);
           instance.stats.entries++;
+
+          // [FIX-SEQUENCE-EXACT-PAYOUT] Same bridge on the recovered path.
+          // Deri's portfolio response also carries payout on the raw object,
+          // so this fires whenever the recovered contract has it.
+          if (recovered && recovered.raw && recovered.raw.payout != null && instance._adaptiveState) {
+            const ct = String(tradeParams.contractType || '');
+            let key = null;
+            if (ct === 'DIGITOVER' && tradeParams.barrier != null) key = `OVER_${Number(tradeParams.barrier)}`;
+            else if (ct === 'DIGITUNDER' && tradeParams.barrier != null) key = `UNDER_${Number(tradeParams.barrier)}`;
+            if (key && Number(recovered.raw.payout) > 1.01 && Number(recovered.raw.payout) < 20) {
+              if (!instance._adaptiveState.lastKnownPayouts) instance._adaptiveState.lastKnownPayouts = {};
+              instance._adaptiveState.lastKnownPayouts[key] = Number(recovered.raw.payout);
+            }
+          }
+
           instance._lastEntryTime = Date.now();
           instance.lastReason = isShadowPhase ? 'SHADOW-PHASE TRADE PLACED (recovered)' : 'TRADE PLACED (recovered)';
           instance._entryFailureBackoffUntil = 0;
