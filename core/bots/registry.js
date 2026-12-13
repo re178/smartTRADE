@@ -30,12 +30,27 @@
 // Payout source priority: OBSERVED (from prior winning trade) > ASSUMED
 // (conservative internal table). Resets to base stake after any WIN.
 //
-// [FIX-SEQUENCE-STAKE] The tradeParams returned by evaluateSequenceBot now
-// carries _dynamicStake: true. Without this flag, runner._getEffectiveStake()
-// silently overrode the computed stake with config.stake, so every trade
-// fired at base stake and recovery never actually escalated. The flag
-// tells the runner to trust tradeParams.stake for this fire. Old bots do
-// NOT set this flag, so their behaviour is unchanged.
+// [FIX-SEQUENCE-STAKE] tradeParams carries _dynamicStake: true so the
+// runner trusts the computed stake instead of overriding with config.stake.
+//
+// [FIX-SEQUENCE-ACC-RACE] CRITICAL BUG FIX. When a recovery loss closed,
+// the runner's stats.pnl could still be stale on the first cycle that saw
+// stats.closedTrades increment. The old code consumed the close anyway
+// (updated lastSeenPnl to the stale value), so the loss was never added
+// to accumulatedLosses. Result: first recovery escalated correctly
+// ($5 loss → $9.73 recovery), but the SECOND recovery loss was silently
+// dropped, so the next recovery fired at base stake ($1.07 instead of
+// $25.50). This fix: if stats.pnl delta is zero OR contradicts the
+// win/loss signal, defer the close consumption by one cycle and retry.
+// A 5-cycle timeout prevents infinite stalls. Only sequence bots are
+// affected — adaptive bots don't use this code path.
+//
+// [FEATURE-RECOVERY-TOGGLE] New config field recoveryEscalationEnabled
+// (default true) on every sequence bot. When false, the bot fires at
+// base stake every cycle (no escalation math runs). The reason string
+// shows "(recovery escalation DISABLED)" so it's visible on the card.
+// Appears as a checkbox in the Start form alongside the other main
+// config fields. Nothing else in the bot logic changes.
 
 'use strict';
 
@@ -288,7 +303,7 @@ function enterAccumulator(growthRate, config, reason) {
 }
 
 // ════════════════════════════════════════════════════════════════
-// ADAPTIVE OVER/UNDER — shared helpers
+// ADAPTIVE OVER/UNDER — shared helpers (unchanged)
 // ════════════════════════════════════════════════════════════════
 
 function getLosingDigits(side, barrier) {
@@ -559,7 +574,7 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
 }
 
 // ════════════════════════════════════════════════════════════════
-// BOTS — 9 adaptive Over/Under bots
+// BOTS — 9 adaptive Over/Under bots (unchanged)
 // ════════════════════════════════════════════════════════════════
 
 function makeAdaptiveBot(id, name, side, barrier, description) {
@@ -628,6 +643,16 @@ function getAssumedPayout(side, barrier) {
 
 function computeRecoveryStake(side, barrier, ctx, a) {
   const baseStake = Math.max(0.35, Number(ctx.config.stake) || 1);
+
+  // [FEATURE-RECOVERY-TOGGLE] If escalation is disabled, fire at base stake.
+  if (ctx.config.recoveryEscalationEnabled === false) {
+    return {
+      stake: baseStake,
+      exact: false,
+      reason: `base stake $${baseStake.toFixed(2)} (recovery escalation DISABLED)`,
+    };
+  }
+
   const accLosses = Math.max(0, Number(a.accumulatedLosses) || 0);
   const buffer = Math.max(0, Number(ctx.config.recoveryProfitBuffer != null ? ctx.config.recoveryProfitBuffer : 1) || 0);
 
@@ -695,6 +720,7 @@ function ensureSequenceState(ctx, initialStep) {
     a.lastRequestedBarrierKey = null;
     a.accumulatedLosses = 0;
     a.lastKnownPayouts = {};
+    a._settleWaits = 0;
   }
   return a;
 }
@@ -718,6 +744,7 @@ function evaluateSequenceBot(ctx, botDef) {
     a.lastSeenLosses = losses;
     a.lastSeenPnl = pnl;
     a.accumulatedLosses = 0;
+    a._settleWaits = 0;
   }
 
   if (closed > a.lastSeenClosed) {
@@ -726,6 +753,36 @@ function evaluateSequenceBot(ctx, botDef) {
     const dPnl = pnl - a.lastSeenPnl;
     const lastResult = dW > dL ? 'WIN' : (dL > dW ? 'LOSS' : null);
 
+    // [FIX-SEQUENCE-ACC-RACE] Wait for stats to fully propagate before
+    // consuming the close. Otherwise a stale stats.pnl read silently
+    // drops the loss from accumulatedLosses — the exact bug that made
+    // consecutive REC losses fire at base stake instead of escalated.
+    const unsettled =
+      (lastResult === null && Math.abs(dPnl) < 0.005) ||
+      (lastResult === 'WIN' && dPnl < -0.005) ||
+      (lastResult === 'LOSS' && dPnl > 0.005);
+
+    if (unsettled) {
+      a._settleWaits = (a._settleWaits || 0) + 1;
+      if (a._settleWaits <= 5) {
+        return wait(
+          `Settling (${a._settleWaits}/5): dW=${dW}, dL=${dL}, dPnl=$${dPnl.toFixed(2)}`
+        );
+      }
+      // Timeout — consume with best effort so we don't stall forever.
+      a._settleWaits = 0;
+      a.lastSeenClosed = closed;
+      a.lastSeenWins = wins;
+      a.lastSeenLosses = losses;
+      a.lastSeenPnl = pnl;
+      return wait(
+        `Settlement timeout — consuming close (dW=${dW}, dL=${dL}, dPnl=$${dPnl.toFixed(2)})`
+      );
+    }
+
+    a._settleWaits = 0;
+
+    // Calibrate payout from a clean WIN
     if (lastResult === 'WIN' && a.lastRequestedStake > 0 && a.lastRequestedBarrierKey && dPnl > 0) {
       const computedPayout = 1 + (dPnl / a.lastRequestedStake);
       if (computedPayout > 1.01 && computedPayout < 20) {
@@ -733,6 +790,7 @@ function evaluateSequenceBot(ctx, botDef) {
       }
     }
 
+    // Accumulate on LOSS, reset on WIN
     if (lastResult === 'LOSS') {
       a.accumulatedLosses = (Number(a.accumulatedLosses) || 0) + Math.abs(dPnl);
     } else if (lastResult === 'WIN') {
@@ -771,9 +829,6 @@ function evaluateSequenceBot(ctx, botDef) {
       duration: ctx.config.durationTicks,
       durationUnit: 't',
       contractClass: 'digit',
-      // [FIX-SEQUENCE-STAKE] Tells runner._getEffectiveStake() to trust
-      // this computed stake instead of overriding it with config.stake.
-      // Only sequence bots set this flag — all old bots are unaffected.
       _dynamicStake: true,
     },
   };
@@ -791,6 +846,11 @@ function makeSequenceBot(id, name, description, botDef) {
       symbol: '1HZ100V',
       stake: 1,
       durationTicks: 1,
+
+      // [FEATURE-RECOVERY-TOGGLE] Master switch for the exact recovery math.
+      // true  → stake escalates on losses (recovery math active).
+      // false → base stake every fire (no escalation, no compounding).
+      recoveryEscalationEnabled: true,
 
       recoveryProfitBuffer: 1,
       recoveryMaxStake: 0,
@@ -907,19 +967,19 @@ const BOTS = {
   sequence_over3_under6_double: makeSequenceBot(
     'sequence_over3_under6_double',
     '58 · OVER 3 – UNDER 6 – UNDER 6 Double Trader',
-    'Fixed 3-trade sequence: OVER 3 → UNDER 6 → UNDER 6, looping forever. Outcomes ignored for sequence advancement. Stake escalates on losses via exact recovery math (see recoveryProfitBuffer). No shadow, no flip, no compound, no threshold-switch recovery. 1-tick expiry default.',
+    'Fixed 3-trade sequence: OVER 3 → UNDER 6 → UNDER 6, looping forever. Outcomes ignored for sequence advancement. Stake escalates on losses via exact recovery math (see recoveryProfitBuffer). Toggle recoveryEscalationEnabled off to disable escalation. No shadow, no flip, no compound, no threshold-switch recovery. 1-tick expiry default.',
     BOT_58_SEQ
   ),
   sequence_over1_under8_recover_over3: makeSequenceBot(
     'sequence_over1_under8_recover_over3',
     '59 · OVER 1 – UNDER 8 – Recover OVER 3 Trader',
-    'Alternates PRIMARY between OVER 1 and UNDER 8 on each win. Any primary loss triggers the OVER 3 recovery trade. Recovery win → back to OVER 1. Recovery loss → retry OVER 3 at a larger stake (exact recovery math). No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
+    'Alternates PRIMARY between OVER 1 and UNDER 8 on each win. Any primary loss triggers the OVER 3 recovery trade. Recovery win → back to OVER 1. Recovery loss → retry OVER 3 at a larger stake (exact recovery math, stacks across consecutive recovery losses). Toggle recoveryEscalationEnabled off to disable escalation. No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
     BOT_59_SEQ
   ),
   sequence_over2_over3_under6: makeSequenceBot(
     'sequence_over2_over3_under6',
     '60 · OVER 2 – OVER 3 – Switch to UNDER 6 Trader',
-    'Staged escalation bot. Starts OVER 2. Consecutive losses escalate: OVER 2 → OVER 3 → UNDER 6, with each stage using exact recovery stake math. Any win resets to OVER 2 at base stake. UNDER 6 (final stage) resolves to OVER 2 regardless of outcome. No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
+    'Staged escalation bot. Starts OVER 2. Consecutive losses escalate: OVER 2 → OVER 3 → UNDER 6, with each stage using exact recovery stake math (stacks across consecutive losses). Any win resets to OVER 2 at base stake. UNDER 6 (final stage) resolves to OVER 2 regardless of outcome. Toggle recoveryEscalationEnabled off to disable escalation. No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
     BOT_60_SEQ
   ),
 };
