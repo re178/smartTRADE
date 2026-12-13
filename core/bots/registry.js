@@ -1,56 +1,5 @@
 // core/bots/registry.js
-// 9 Adaptive Over/Under bots (RTS specification) + 3 Sequence bots.
-//
-// Design intent (adaptive bots):
-//   OBSERVE → IDENTIFY → ESTABLISH CONDITIONS → EXECUTE → REASSESS → ADAPT
-//
-// [FEATURE-SEQUENCE-BOTS] Adds 3 order-of-fire sequence bots:
-//   sequence_over3_under6_double      — fixed OV3 → UN6 → UN6 loop
-//   sequence_over1_under8_recover_over3 — OV1 ↔ UN8 primary, OV3 recovery
-//   sequence_over2_over3_under6        — OV2 → OV3 → UN6 staged escalation
-//
-// These bots perform NO market analysis. They fire DIGITOVER/DIGITUNDER
-// contracts in a fixed or outcome-driven order. Designed for use when the
-// human has already decided to trade (manual analysis done). Default config
-// disables shadow, flip, compound and threshold-switch recovery — the
-// sequence itself is the entire entry/recovery logic.
-//
-// State persistence: sequence state lives in ctx.adaptiveState (the same
-// per-instance bucket the adaptive bots use), so no runner changes are
-// required. Trade closes are detected by comparing stats.closedTrades to
-// a previously-seen value; the win/loss of the trade that just closed is
-// inferred from stats.wins / stats.losses deltas, and the realized PnL
-// delta drives both loss accumulation and payout self-calibration.
-//
-// [FIX-SEQUENCE-EXACT-RECOVERY] Sequence bots now recover with an EXACT
-// stake escalation instead of a flat one. Recovery stake is computed as:
-//
-//     stake = (accumulated_losses + profit_buffer) / (payout - 1)
-//
-// Payout source priority: OBSERVED (from prior winning trade) > ASSUMED
-// (conservative internal table). Resets to base stake after any WIN.
-//
-// [FIX-SEQUENCE-STAKE] tradeParams carries _dynamicStake: true so the
-// runner trusts the computed stake instead of overriding with config.stake.
-//
-// [FIX-SEQUENCE-ACC-RACE] CRITICAL BUG FIX. When a recovery loss closed,
-// the runner's stats.pnl could still be stale on the first cycle that saw
-// stats.closedTrades increment. The old code consumed the close anyway
-// (updated lastSeenPnl to the stale value), so the loss was never added
-// to accumulatedLosses. Result: first recovery escalated correctly
-// ($5 loss → $9.73 recovery), but the SECOND recovery loss was silently
-// dropped, so the next recovery fired at base stake ($1.07 instead of
-// $25.50). This fix: if stats.pnl delta is zero OR contradicts the
-// win/loss signal, defer the close consumption by one cycle and retry.
-// A 5-cycle timeout prevents infinite stalls. Only sequence bots are
-// affected — adaptive bots don't use this code path.
-//
-// [FEATURE-RECOVERY-TOGGLE] New config field recoveryEscalationEnabled
-// (default true) on every sequence bot. When false, the bot fires at
-// base stake every cycle (no escalation math runs). The reason string
-// shows "(recovery escalation DISABLED)" so it's visible on the card.
-// Appears as a checkbox in the Start form alongside the other main
-// config fields. Nothing else in the bot logic changes.
+
 
 'use strict';
 
