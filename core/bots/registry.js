@@ -1,49 +1,5 @@
 // core/bots/registry.js
-// 9 Adaptive Over/Under bots (RTS specification) + 3 Sequence bots.
-//
-// Design intent (adaptive bots):
-//   OBSERVE → IDENTIFY → ESTABLISH CONDITIONS → EXECUTE → REASSESS → ADAPT
-//
-// [FEATURE-SEQUENCE-BOTS] Adds 3 order-of-fire sequence bots:
-//   sequence_over3_under6_double      — fixed OV3 → UN6 → UN6 loop
-//   sequence_over1_under8_recover_over3 — OV1 ↔ UN8 primary, OV3 recovery
-//   sequence_over2_over3_under6        — OV2 → OV3 → UN6 staged escalation
-//
-// These bots perform NO market analysis. They fire DIGITOVER/DIGITUNDER
-// contracts in a fixed or outcome-driven order. Designed for use when the
-// human has already decided to trade (manual analysis done). Default config
-// disables shadow, flip, compound and threshold-switch recovery — the
-// sequence itself is the entire entry/recovery logic.
-//
-// State persistence: sequence state lives in ctx.adaptiveState (the same
-// per-instance bucket the adaptive bots use), so no runner changes are
-// required. Trade closes are detected by comparing stats.closedTrades to
-// a previously-seen value; the win/loss of the trade that just closed is
-// inferred from stats.wins / stats.losses deltas.
-//
-// [FIX-ADAPTIVE-CONFIGURABLE] All previously hardcoded thresholds in the
-// adaptive logic are config fields (present in defaultConfig, therefore
-// rendered in the form and submitted at Start).
-//
-// [FIX-SEQUENCE-ACC-RACE-V2] Consecutive REC losses were being dropped from
-// the accumulator. On the first cycle where stats.closedTrades incremented,
-// stats.pnl could still hold the PREVIOUS close's delta — non-zero but
-// stale, so the old "unsettled" guard (which only checked dPnl === 0)
-// missed it. Accumulator stayed flat, and the next REC fire used base
-// stake instead of escalated stake.
-//
-// Fix:
-//   • Settle guard now checks SIGN MATCH too, not just magnitude.
-//   • Timeout after 5 cycles falls back to a.lastRequestedStake (the exact
-//     loss for a 1-tick digit contract) so a loss is NEVER dropped.
-//   • On every consume, lossAmount = max(|dPnl|, |lastRequestedStake|)
-//     so the accumulation can never undercount a real loss.
-//   • WIN reset requires POSITIVE dPnl (prevents phantom resets).
-//
-// [FEATURE-RECOVERY-TOGGLE] recoveryEscalationEnabled (default true) on
-// every sequence bot. When unchecked in the Start form, the bot fires at
-// base stake every cycle — no escalation math runs. The reason string
-// shows "(recovery escalation DISABLED)" so it's visible on the card.
+
 
 'use strict';
 
