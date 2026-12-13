@@ -1,5 +1,22 @@
 // core/bots/registry.js
-
+// 9 Adaptive Over/Under bots (RTS specification) + 3 Sequence bots.
+//
+// [FIX-SEQUENCE-ACC-RACE-V2] Consecutive REC losses were being dropped from
+// the accumulator. On the first cycle where stats.closedTrades incremented,
+// stats.pnl could still hold the PREVIOUS close's delta — non-zero but
+// stale, so the old "unsettled" guard (which only checked dPnl === 0)
+// missed it. Accumulator stayed flat, and the next REC fire used base
+// stake instead of escalated stake.
+//
+// Fix:
+//   • Settle guard now checks SIGN MATCH too, not just magnitude.
+//   • Timeout after 5 cycles falls back to a.lastRequestedStake (the exact
+//     loss for a 1-tick digit contract) so a loss is NEVER dropped.
+//   • WIN reset requires POSITIVE dPnl (prevents phantom resets).
+//
+// [FEATURE-RECOVERY-TOGGLE] recoveryEscalationEnabled (default true)
+// disables the exact recovery math when unchecked — fires at base stake.
+// Nothing else in the bot logic changes.
 
 'use strict';
 
@@ -101,18 +118,11 @@ function enterMultiplier(direction, config, overrides, reasons) {
   const finalTakeProfit = (config.takeProfitLevel != null && config.takeProfitLevel !== '')
     ? Number(config.takeProfitLevel)
     : (overrides.takeProfitLevel != null ? Number(overrides.takeProfitLevel) : null);
-
   return {
-    action: 'ENTER',
-    direction,
-    reasons,
+    action: 'ENTER', direction, reasons,
     tradeParams: {
-      symbol: config.symbol,
-      direction,
-      stake: config.stake,
-      multiplier: config.multiplier,
-      duration: null,
-      durationUnit: null,
+      symbol: config.symbol, direction, stake: config.stake, multiplier: config.multiplier,
+      duration: null, durationUnit: null,
       knockoutLevel: roundPrice(config.symbol, finalKnockout),
       takeProfitLevel: roundPrice(config.symbol, finalTakeProfit),
       contractClass: 'multiplier',
@@ -122,49 +132,30 @@ function enterMultiplier(direction, config, overrides, reasons) {
 
 function enterDigit(contractType, config, reason) {
   return {
-    action: 'ENTER',
-    direction: contractType,
-    reasons: [reason],
+    action: 'ENTER', direction: contractType, reasons: [reason],
     tradeParams: {
-      symbol: config.symbol,
-      contractType,
-      stake: config.stake,
-      duration: config.durationTicks,
-      durationUnit: 't',
-      contractClass: 'digit',
+      symbol: config.symbol, contractType, stake: config.stake,
+      duration: config.durationTicks, durationUnit: 't', contractClass: 'digit',
     },
   };
 }
 
 function enterDigitBarrier(contractType, barrier, config, reason) {
   return {
-    action: 'ENTER',
-    direction: contractType,
-    reasons: [reason],
+    action: 'ENTER', direction: contractType, reasons: [reason],
     tradeParams: {
-      symbol: config.symbol,
-      contractType,
-      barrier,
-      stake: config.stake,
-      duration: config.durationTicks,
-      durationUnit: 't',
-      contractClass: 'digit',
+      symbol: config.symbol, contractType, barrier, stake: config.stake,
+      duration: config.durationTicks, durationUnit: 't', contractClass: 'digit',
     },
   };
 }
 
 function enterBinary(contractType, config, reason) {
   return {
-    action: 'ENTER',
-    direction: contractType,
-    reasons: [reason],
+    action: 'ENTER', direction: contractType, reasons: [reason],
     tradeParams: {
-      symbol: config.symbol,
-      contractType,
-      stake: config.stake,
-      duration: config.durationTicks,
-      durationUnit: 't',
-      contractClass: 'binary',
+      symbol: config.symbol, contractType, stake: config.stake,
+      duration: config.durationTicks, durationUnit: 't', contractClass: 'binary',
     },
   };
 }
@@ -172,18 +163,11 @@ function enterBinary(contractType, config, reason) {
 function enterTouch(touchDirection, barrier, config, reason) {
   const contractType = touchDirection === 'TOUCH' ? 'ONETOUCH' : 'NOTOUCH';
   return {
-    action: 'ENTER',
-    direction: contractType,
-    reasons: [reason],
+    action: 'ENTER', direction: contractType, reasons: [reason],
     tradeParams: {
-      symbol: config.symbol,
-      contractClass: 'touch',
-      contractType,
-      touchDirection,
-      barrier: String(barrier),
-      stake: config.stake,
-      duration: config.durationMinutes != null ? Number(config.durationMinutes) : 10,
-      durationUnit: 'm',
+      symbol: config.symbol, contractClass: 'touch', contractType, touchDirection,
+      barrier: String(barrier), stake: config.stake,
+      duration: config.durationMinutes != null ? Number(config.durationMinutes) : 10, durationUnit: 'm',
     },
   };
 }
@@ -191,18 +175,11 @@ function enterTouch(touchDirection, barrier, config, reason) {
 function enterVanilla(direction, barrier, config, reason) {
   const contractType = direction === 'BUY' ? 'VANILLALONGCALL' : 'VANILLALONGPUT';
   return {
-    action: 'ENTER',
-    direction,
-    reasons: [reason],
+    action: 'ENTER', direction, reasons: [reason],
     tradeParams: {
-      symbol: config.symbol,
-      contractClass: 'vanilla',
-      contractType,
-      direction,
-      barrier: String(barrier),
-      stake: config.stake,
-      duration: config.durationMinutes != null ? Number(config.durationMinutes) : 60,
-      durationUnit: 'm',
+      symbol: config.symbol, contractClass: 'vanilla', contractType, direction,
+      barrier: String(barrier), stake: config.stake,
+      duration: config.durationMinutes != null ? Number(config.durationMinutes) : 60, durationUnit: 'm',
     },
   };
 }
@@ -210,21 +187,13 @@ function enterVanilla(direction, barrier, config, reason) {
 function enterTurbo(direction, barrier, config, reason) {
   const contractType = direction === 'BUY' ? 'TURBOSLONG' : 'TURBOSSHORT';
   const takeProfit = config.turboTakeProfit != null && Number(config.turboTakeProfit) > 0
-    ? Number(config.turboTakeProfit)
-    : null;
+    ? Number(config.turboTakeProfit) : null;
   return {
-    action: 'ENTER',
-    direction,
-    reasons: [reason],
+    action: 'ENTER', direction, reasons: [reason],
     tradeParams: {
-      symbol: config.symbol,
-      contractClass: 'turbo',
-      contractType,
-      direction,
-      barrier: String(barrier),
-      stake: config.stake,
-      duration: config.durationMinutes != null ? Number(config.durationMinutes) : 15,
-      durationUnit: 'm',
+      symbol: config.symbol, contractClass: 'turbo', contractType, direction,
+      barrier: String(barrier), stake: config.stake,
+      duration: config.durationMinutes != null ? Number(config.durationMinutes) : 15, durationUnit: 'm',
       takeProfit,
     },
   };
@@ -232,37 +201,27 @@ function enterTurbo(direction, barrier, config, reason) {
 
 function enterAccumulator(growthRate, config, reason) {
   const takeProfit = config.accumulatorTakeProfit != null && Number(config.accumulatorTakeProfit) > 0
-    ? Number(config.accumulatorTakeProfit)
-    : null;
+    ? Number(config.accumulatorTakeProfit) : null;
   return {
-    action: 'ENTER',
-    direction: 'ACCU',
-    reasons: [reason],
+    action: 'ENTER', direction: 'ACCU', reasons: [reason],
     tradeParams: {
-      symbol: config.symbol,
-      contractClass: 'accumulator',
-      contractType: 'ACCU',
-      growthRate: Number(growthRate),
-      stake: config.stake,
-      duration: config.durationTicks != null ? Number(config.durationTicks) : 30,
-      durationUnit: 't',
+      symbol: config.symbol, contractClass: 'accumulator', contractType: 'ACCU',
+      growthRate: Number(growthRate), stake: config.stake,
+      duration: config.durationTicks != null ? Number(config.durationTicks) : 30, durationUnit: 't',
       takeProfit,
     },
   };
 }
 
 // ════════════════════════════════════════════════════════════════
-// ADAPTIVE OVER/UNDER — shared helpers (unchanged)
+// ADAPTIVE (unchanged)
 // ════════════════════════════════════════════════════════════════
 
 function getLosingDigits(side, barrier) {
   const b = Number(barrier);
   const out = [];
-  if (side === 'OVER') {
-    for (let d = 0; d <= b; d++) out.push(d);
-  } else {
-    for (let d = b; d <= 9; d++) out.push(d);
-  }
+  if (side === 'OVER') { for (let d = 0; d <= b; d++) out.push(d); }
+  else { for (let d = b; d <= 9; d++) out.push(d); }
   return out;
 }
 
@@ -284,53 +243,25 @@ function deriveRuleFromObservation(observationDigits, side, barrier, config) {
   const minSamples = Math.max(1, Number(c.adaptiveMinSamplesForLearning) || 10);
   const minTh = Math.max(1, Number(c.adaptiveMinThreshold) || 2);
   const maxTh = Math.max(minTh, Number(c.adaptiveMaxThreshold) || 8);
-
   if (!Array.isArray(observationDigits) || observationDigits.length < minSamples) {
-    return {
-      streakThreshold: minTh,
-      source: 'default_insufficient',
-      sampleSize: observationDigits ? observationDigits.length : 0,
-    };
+    return { streakThreshold: minTh, source: 'default_insufficient', sampleSize: observationDigits ? observationDigits.length : 0 };
   }
-
   const losingSet = new Set(getLosingDigits(side, barrier));
-
   const runs = [];
   let current = 0;
   for (const d of observationDigits) {
-    if (losingSet.has(d)) {
-      current++;
-    } else {
-      if (current > 0) runs.push(current);
-      current = 0;
-    }
+    if (losingSet.has(d)) current++;
+    else { if (current > 0) runs.push(current); current = 0; }
   }
-
   if (runs.length === 0) {
-    return {
-      streakThreshold: minTh,
-      source: 'default_rare',
-      sampleSize: observationDigits.length,
-      runCount: 0,
-    };
+    return { streakThreshold: minTh, source: 'default_rare', sampleSize: observationDigits.length, runCount: 0 };
   }
-
   const mean = runs.reduce((a, b) => a + b, 0) / runs.length;
   const sorted = runs.slice().sort((a, b) => a - b);
   const median = sorted[Math.floor(sorted.length / 2)];
   const p75 = sorted[Math.floor(sorted.length * 0.75)] || sorted[sorted.length - 1];
-
   const threshold = Math.max(minTh, Math.min(maxTh, Math.ceil(mean)));
-
-  return {
-    streakThreshold: threshold,
-    meanRunLength: Number(mean.toFixed(2)),
-    medianRunLength: median,
-    p75RunLength: p75,
-    runCount: runs.length,
-    sampleSize: observationDigits.length,
-    source: 'adaptive',
-  };
+  return { streakThreshold: threshold, meanRunLength: Number(mean.toFixed(2)), medianRunLength: median, p75RunLength: p75, runCount: runs.length, sampleSize: observationDigits.length, source: 'adaptive' };
 }
 
 function ensureAdaptiveState(ctx) {
@@ -359,30 +290,22 @@ function ensureAdaptiveState(ctx) {
 function accumulateObservation(adaptive, dv, config) {
   const currentSampleSize = Number(dv.sampleSize) || 0;
   const currentLastTickAt = Number(dv.lastTickAt) || 0;
-
   if (!adaptive.lastSeenTickAt) {
     adaptive.lastSeenTickAt = currentLastTickAt;
     adaptive.lastSeenSampleSize = currentSampleSize;
     return;
   }
-
   if (currentLastTickAt <= adaptive.lastSeenTickAt) return;
-
   const recent = dv.recentDigits || [];
   if (recent.length === 0) return;
-
   const delta = Math.max(1, currentSampleSize - adaptive.lastSeenSampleSize);
   const newDigits = (currentSampleSize > adaptive.lastSeenSampleSize && delta <= recent.length)
-    ? recent.slice(-delta)
-    : [recent[recent.length - 1]];
-
+    ? recent.slice(-delta) : [recent[recent.length - 1]];
   for (const d of newDigits) adaptive.observationDigits.push(d);
-
   const bufCap = Math.max(50, Number((config || {}).adaptiveMaxObservationBuffer) || 500);
   if (adaptive.observationDigits.length > bufCap) {
     adaptive.observationDigits = adaptive.observationDigits.slice(-bufCap);
   }
-
   adaptive.lastSeenSampleSize = currentSampleSize;
   adaptive.lastSeenTickAt = currentLastTickAt;
 }
@@ -391,11 +314,9 @@ function updateAdaptiveRecovery(adaptive, stats, config) {
   const wins = Number(stats.wins) || 0;
   const losses = Number(stats.losses) || 0;
   const closed = Number(stats.closedTrades) || 0;
-
   if (closed > adaptive.observedClosedTrades) {
     const deltaWins = wins - adaptive.observedWins;
     const deltaLosses = losses - adaptive.observedLosses;
-
     if (deltaLosses > 0) {
       adaptive.consecutiveLosses += deltaLosses;
       adaptive.inRecovery = true;
@@ -407,7 +328,6 @@ function updateAdaptiveRecovery(adaptive, stats, config) {
       adaptive.consecutiveLosses = 0;
       adaptive.inRecovery = false;
     }
-
     adaptive.observedWins = wins;
     adaptive.observedLosses = losses;
     adaptive.observedClosedTrades = closed;
@@ -417,17 +337,13 @@ function updateAdaptiveRecovery(adaptive, stats, config) {
 function evaluateAdaptiveBot(ctx, side, barrier) {
   const dv = sanitizeDigitView(ctx.digitView);
   if (!dv) return wait('Corrupt or missing digit data');
-
   const config = ctx.config;
   const stats = ctx.stats;
   const adaptive = ensureAdaptiveState(ctx);
-
   updateAdaptiveRecovery(adaptive, stats, config);
-
   const now = Date.now();
   const adaptiveOn = config.adaptiveEnabled === true;
   const phaseDuration = Number(config.adaptivePhaseDurationMs) || 60000;
-
   if (adaptiveOn) {
     if (!adaptive._wasAdaptive) {
       adaptive._wasAdaptive = true;
@@ -438,27 +354,17 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
       adaptive.lastSeenTickAt = Number(dv.lastTickAt) || 0;
       adaptive.derivedRule = null;
     }
-
     const phaseElapsed = now - adaptive.phaseStartedAt;
-
     if (adaptive.phase === 'observing') {
       accumulateObservation(adaptive, dv, config);
-
       if (phaseElapsed >= phaseDuration) {
         adaptive.derivedRule = deriveRuleFromObservation(adaptive.observationDigits, side, barrier, config);
         adaptive.phase = 'trading';
         adaptive.phaseStartedAt = now;
-        return wait(
-          `${side} ${barrier}: observation complete (${adaptive.observationDigits.length} ticks, ` +
-          `threshold=${adaptive.derivedRule.streakThreshold}, source=${adaptive.derivedRule.source}) → TRADING`
-        );
+        return wait(`${side} ${barrier}: observation complete (${adaptive.observationDigits.length} ticks, threshold=${adaptive.derivedRule.streakThreshold}, source=${adaptive.derivedRule.source}) → TRADING`);
       }
-      return wait(
-        `${side} ${barrier}: observing ${Math.floor(phaseElapsed / 1000)}s/` +
-        `${Math.floor(phaseDuration / 1000)}s (${adaptive.observationDigits.length} ticks)`
-      );
+      return wait(`${side} ${barrier}: observing ${Math.floor(phaseElapsed / 1000)}s/${Math.floor(phaseDuration / 1000)}s (${adaptive.observationDigits.length} ticks)`);
     }
-
     if (adaptive.phase === 'trading' && phaseElapsed >= phaseDuration) {
       adaptive.phase = 'observing';
       adaptive.phaseStartedAt = now;
@@ -472,13 +378,9 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
     if (!adaptive.derivedRule || adaptive.derivedRule.source !== 'fixed') {
       const minTh = Math.max(1, Number(config.adaptiveMinThreshold) || 2);
       const maxTh = Math.max(minTh, Number(config.adaptiveMaxThreshold) || 8);
-      adaptive.derivedRule = {
-        streakThreshold: Math.max(minTh, Math.min(maxTh, Number(config.adaptiveDefaultStreakThreshold) || 3)),
-        source: 'fixed',
-      };
+      adaptive.derivedRule = { streakThreshold: Math.max(minTh, Math.min(maxTh, Number(config.adaptiveDefaultStreakThreshold) || 3)), source: 'fixed' };
     }
   }
-
   if (now < adaptive.postLossCooldownUntil) {
     const remaining = Math.ceil((adaptive.postLossCooldownUntil - now) / 1000);
     return wait(`${side} ${barrier}: recovery cooldown ${remaining}s`);
@@ -487,90 +389,46 @@ function evaluateAdaptiveBot(ctx, side, barrier) {
     const remaining = Math.ceil((adaptive.postEntryCooldownUntil - now) / 1000);
     return wait(`${side} ${barrier}: entry cooldown ${remaining}s`);
   }
-
   const maxLosses = Number(config.adaptiveMaxConsecutiveLosses) || 5;
   if (adaptive.consecutiveLosses >= maxLosses) {
-    return wait(
-      `${side} ${barrier}: suspended — ${adaptive.consecutiveLosses} consecutive losses ` +
-      `(max ${maxLosses}). Manual reset required.`
-    );
+    return wait(`${side} ${barrier}: suspended — ${adaptive.consecutiveLosses} consecutive losses (max ${maxLosses}). Manual reset required.`);
   }
-
   const currentStreak = currentLosingStreak(dv.recentDigits, side, barrier);
   const baseThreshold = adaptive.derivedRule.streakThreshold;
   const recoveryMultiplier = Math.max(1, Number(config.adaptiveRecoveryStricterMultiplier) || 1.5);
-  const requiredThreshold = adaptive.inRecovery
-    ? Math.ceil(baseThreshold * recoveryMultiplier)
-    : baseThreshold;
-
+  const requiredThreshold = adaptive.inRecovery ? Math.ceil(baseThreshold * recoveryMultiplier) : baseThreshold;
   if (currentStreak < requiredThreshold) {
     const recoveryTag = adaptive.inRecovery ? ` (RECOVERY, stricter)` : '';
-    return wait(
-      `${side} ${barrier}: losing streak ${currentStreak}/${requiredThreshold}${recoveryTag}`
-    );
+    return wait(`${side} ${barrier}: losing streak ${currentStreak}/${requiredThreshold}${recoveryTag}`);
   }
-
   const contractType = side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
   const recoveryTag = adaptive.inRecovery ? ', RECOVERY' : '';
-  const reason =
-    `${side} ${barrier}: ${currentStreak}-tick persistence ` +
-    `(threshold=${requiredThreshold}, source=${adaptive.derivedRule.source}${recoveryTag})`;
-
+  const reason = `${side} ${barrier}: ${currentStreak}-tick persistence (threshold=${requiredThreshold}, source=${adaptive.derivedRule.source}${recoveryTag})`;
   const entryCooldownMs = Math.max(0, Number(config.adaptivePostEntryCooldownMs) || 5000);
   adaptive.postEntryCooldownUntil = now + entryCooldownMs;
-
   return enterDigitBarrier(contractType, barrier, config, reason);
 }
 
-// ════════════════════════════════════════════════════════════════
-// BOTS — 9 adaptive Over/Under bots (unchanged)
-// ════════════════════════════════════════════════════════════════
-
 function makeAdaptiveBot(id, name, side, barrier, description) {
-  const theoreticalWinRate = side === 'OVER'
-    ? (10 - barrier - 1) / 10
-    : barrier / 10;
+  const theoreticalWinRate = side === 'OVER' ? (10 - barrier - 1) / 10 : barrier / 10;
   return {
-    id,
-    name,
-    description,
-    assetClass: 'synthetic_digit',
-    contractClass: 'digit',
+    id, name, description,
+    assetClass: 'synthetic_digit', contractClass: 'digit',
     baseRate: theoreticalWinRate,
     defaultConfig: {
-      symbol: '1HZ100V',
-      stake: 1,
-      durationTicks: 1,
-
-      adaptiveEnabled: false,
-      adaptivePhaseDurationMs: 60000,
-      adaptiveDefaultStreakThreshold: 3,
-
-      adaptiveMinSamplesForLearning: 10,
-      adaptiveMinThreshold: 2,
-      adaptiveMaxThreshold: 8,
-      adaptiveMaxObservationBuffer: 500,
-
-      adaptiveMaxConsecutiveLosses: 5,
-      adaptiveRecoveryCooldownMs: 30000,
-      adaptiveRecoveryStricterMultiplier: 1.5,
-      adaptivePostEntryCooldownMs: 5000,
-
+      symbol: '1HZ100V', stake: 1, durationTicks: 1,
+      adaptiveEnabled: false, adaptivePhaseDurationMs: 60000, adaptiveDefaultStreakThreshold: 3,
+      adaptiveMinSamplesForLearning: 10, adaptiveMinThreshold: 2, adaptiveMaxThreshold: 8, adaptiveMaxObservationBuffer: 500,
+      adaptiveMaxConsecutiveLosses: 5, adaptiveRecoveryCooldownMs: 30000, adaptiveRecoveryStricterMultiplier: 1.5, adaptivePostEntryCooldownMs: 5000,
       stopAfterLosses: 0,
-
-      flipEnabled: false,
-      shadowWinsRequired: 0,
-      shadowObservational: false,
-      compoundEnabled: false,
+      flipEnabled: false, shadowWinsRequired: 0, shadowObservational: false, compoundEnabled: false,
     },
-    evaluate(ctx) {
-      return evaluateAdaptiveBot(ctx, side, barrier);
-    },
+    evaluate(ctx) { return evaluateAdaptiveBot(ctx, side, barrier); },
   };
 }
 
 // ════════════════════════════════════════════════════════════════
-// SEQUENCE BOTS — order-of-fire sequencers (no market analysis)
+// SEQUENCE BOTS
 // ════════════════════════════════════════════════════════════════
 
 const ASSUMED_PAYOUTS = {
@@ -593,11 +451,10 @@ function getAssumedPayout(side, barrier) {
 function computeRecoveryStake(side, barrier, ctx, a) {
   const baseStake = Math.max(0.35, Number(ctx.config.stake) || 1);
 
-  // [FEATURE-RECOVERY-TOGGLE] If escalation is disabled, fire at base stake.
+  // [FEATURE-RECOVERY-TOGGLE] Honor the disable switch
   if (ctx.config.recoveryEscalationEnabled === false) {
     return {
-      stake: baseStake,
-      exact: false,
+      stake: baseStake, exact: false,
       reason: `base stake $${baseStake.toFixed(2)} (recovery escalation DISABLED)`,
     };
   }
@@ -607,8 +464,7 @@ function computeRecoveryStake(side, barrier, ctx, a) {
 
   if (accLosses <= 0.005) {
     return {
-      stake: baseStake,
-      exact: false,
+      stake: baseStake, exact: false,
       reason: `base stake $${baseStake.toFixed(2)} (no accumulated losses)`,
     };
   }
@@ -617,11 +473,9 @@ function computeRecoveryStake(side, barrier, ctx, a) {
   const observed = Number(a.lastKnownPayouts && a.lastKnownPayouts[key]);
   let payout, source;
   if (Number.isFinite(observed) && observed > 1.01 && observed < 20) {
-    payout = observed;
-    source = 'observed';
+    payout = observed; source = 'observed';
   } else {
-    payout = getAssumedPayout(side, barrier);
-    source = 'assumed';
+    payout = getAssumedPayout(side, barrier); source = 'assumed';
   }
 
   const ratio = Math.max(1.01, payout);
@@ -637,23 +491,10 @@ function computeRecoveryStake(side, barrier, ctx, a) {
   const isCapped = needed > maxStake + 0.005;
   const finalStake = Math.max(0.35, Math.round(capped * 100) / 100);
 
-  const capTag = isCapped
-    ? ` · CAPPED at $${maxStake.toFixed(2)} (full recovery needs $${needed.toFixed(2)})`
-    : '';
-  const reason =
-    `recover $${accLosses.toFixed(2)} + buffer $${buffer.toFixed(2)} = ` +
-    `$${(accLosses + buffer).toFixed(2)} target · payout ${ratio.toFixed(2)} (${source}) ` +
-    `→ stake $${finalStake.toFixed(2)}${capTag}`;
+  const capTag = isCapped ? ` · CAPPED at $${maxStake.toFixed(2)} (full recovery needs $${needed.toFixed(2)})` : '';
+  const reason = `recover $${accLosses.toFixed(2)} + buffer $${buffer.toFixed(2)} = $${(accLosses + buffer).toFixed(2)} target · payout ${ratio.toFixed(2)} (${source}) → stake $${finalStake.toFixed(2)}${capTag}`;
 
-  return {
-    stake: finalStake,
-    exact: !isCapped,
-    payout,
-    payoutSource: source,
-    needed,
-    capped: isCapped,
-    reason,
-  };
+  return { stake: finalStake, exact: !isCapped, payout, payoutSource: source, needed, capped: isCapped, reason };
 }
 
 function ensureSequenceState(ctx, initialStep) {
@@ -700,54 +541,64 @@ function evaluateSequenceBot(ctx, botDef) {
     const dW = wins - a.lastSeenWins;
     const dL = losses - a.lastSeenLosses;
     const dPnl = pnl - a.lastSeenPnl;
-    const lastResult = dW > dL ? 'WIN' : (dL > dW ? 'LOSS' : null);
 
-    // [FIX-SEQUENCE-ACC-RACE] Wait for stats to fully propagate before
-    // consuming the close. Otherwise a stale stats.pnl read silently
-    // drops the loss from accumulatedLosses — the exact bug that made
-    // consecutive REC losses fire at base stake instead of escalated.
+    let lastResult;
+    if (dW > 0 && dL === 0) lastResult = 'WIN';
+    else if (dL > 0 && dW === 0) lastResult = 'LOSS';
+    else if (dW > dL) lastResult = 'WIN';
+    else if (dL > dW) lastResult = 'LOSS';
+    else lastResult = null;
+
+    const pnlNeutral = Math.abs(dPnl) < 0.005;
+    const pnlSignMatches =
+      (lastResult === 'WIN' && dPnl > 0.005) ||
+      (lastResult === 'LOSS' && dPnl < -0.005);
+
     const unsettled =
-      (lastResult === null && Math.abs(dPnl) < 0.005) ||
-      (lastResult === 'WIN' && dPnl < -0.005) ||
-      (lastResult === 'LOSS' && dPnl > 0.005);
+      (lastResult === null) ||
+      (lastResult !== null && pnlNeutral) ||
+      (lastResult !== null && !pnlNeutral && !pnlSignMatches);
 
     if (unsettled) {
       a._settleWaits = (a._settleWaits || 0) + 1;
       if (a._settleWaits <= 5) {
-        return wait(
-          `Settling (${a._settleWaits}/5): dW=${dW}, dL=${dL}, dPnl=$${dPnl.toFixed(2)}`
-        );
+        return wait(`Settling (${a._settleWaits}/5): dW=${dW} dL=${dL} dPnl=$${dPnl.toFixed(4)}`);
       }
-      // Timeout — consume with best effort so we don't stall forever.
+      // Timeout — force-consume using requested stake (authoritative loss)
       a._settleWaits = 0;
+      if (lastResult === 'LOSS') {
+        const lossAmount = Math.max(Math.abs(dPnl), Math.abs(Number(a.lastRequestedStake) || 0));
+        a.accumulatedLosses = (Number(a.accumulatedLosses) || 0) + lossAmount;
+      } else if (lastResult === 'WIN' && dPnl > 0.005) {
+        a.accumulatedLosses = 0;
+      }
+      // WIN with non-positive pnl → ambiguous, don't reset
+
+      botDef.advance(a, lastResult);
       a.lastSeenClosed = closed;
       a.lastSeenWins = wins;
       a.lastSeenLosses = losses;
       a.lastSeenPnl = pnl;
-      return wait(
-        `Settlement timeout — consuming close (dW=${dW}, dL=${dL}, dPnl=$${dPnl.toFixed(2)})`
-      );
+      return wait(`Settlement timeout — force-consumed ${lastResult || 'UNKNOWN'}`);
     }
 
     a._settleWaits = 0;
 
-    // Calibrate payout from a clean WIN
-    if (lastResult === 'WIN' && a.lastRequestedStake > 0 && a.lastRequestedBarrierKey && dPnl > 0) {
-      const computedPayout = 1 + (dPnl / a.lastRequestedStake);
-      if (computedPayout > 1.01 && computedPayout < 20) {
-        a.lastKnownPayouts[a.lastRequestedBarrierKey] = Number(computedPayout.toFixed(4));
+    if (lastResult === 'WIN') {
+      if (a.lastRequestedStake > 0 && a.lastRequestedBarrierKey && dPnl > 0) {
+        const computedPayout = 1 + (dPnl / a.lastRequestedStake);
+        if (computedPayout > 1.01 && computedPayout < 20) {
+          a.lastKnownPayouts[a.lastRequestedBarrierKey] = Number(computedPayout.toFixed(4));
+        }
       }
-    }
-
-    // Accumulate on LOSS, reset on WIN
-    if (lastResult === 'LOSS') {
-      a.accumulatedLosses = (Number(a.accumulatedLosses) || 0) + Math.abs(dPnl);
-    } else if (lastResult === 'WIN') {
       a.accumulatedLosses = 0;
+    } else if (lastResult === 'LOSS') {
+      // Prefer the greater of |dPnl| and requested stake — never undercount
+      const lossAmount = Math.max(Math.abs(dPnl), Math.abs(Number(a.lastRequestedStake) || 0));
+      a.accumulatedLosses = (Number(a.accumulatedLosses) || 0) + lossAmount;
     }
 
     botDef.advance(a, lastResult);
-
     a.lastSeenClosed = closed;
     a.lastSeenWins = wins;
     a.lastSeenLosses = losses;
@@ -760,7 +611,6 @@ function evaluateSequenceBot(ctx, botDef) {
 
   const step = botDef.current(a);
   const contractType = step.side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-
   const stakeResult = computeRecoveryStake(step.side, step.barrier, ctx, a);
 
   a.lastRequestedStake = stakeResult.stake;
@@ -785,36 +635,18 @@ function evaluateSequenceBot(ctx, botDef) {
 
 function makeSequenceBot(id, name, description, botDef) {
   return {
-    id,
-    name,
-    description,
-    assetClass: 'synthetic_digit',
-    contractClass: 'digit',
-    baseRate: 0,
+    id, name, description,
+    assetClass: 'synthetic_digit', contractClass: 'digit', baseRate: 0,
     defaultConfig: {
-      symbol: '1HZ100V',
-      stake: 1,
-      durationTicks: 1,
-
-      // [FEATURE-RECOVERY-TOGGLE] Master switch for the exact recovery math.
-      // true  → stake escalates on losses (recovery math active).
-      // false → base stake every fire (no escalation, no compounding).
+      symbol: '1HZ100V', stake: 1, durationTicks: 1,
       recoveryEscalationEnabled: true,
-
       recoveryProfitBuffer: 1,
       recoveryMaxStake: 0,
-
       stopAfterLosses: 0,
-
-      flipEnabled: false,
-      shadowWinsRequired: 0,
-      shadowObservational: false,
-      compoundEnabled: false,
-      recoveryEnabled: false,
+      flipEnabled: false, shadowWinsRequired: 0, shadowObservational: false,
+      compoundEnabled: false, recoveryEnabled: false,
     },
-    evaluate(ctx) {
-      return evaluateSequenceBot(ctx, botDef);
-    },
+    evaluate(ctx) { return evaluateSequenceBot(ctx, botDef); },
   };
 }
 
@@ -828,9 +660,7 @@ const BOT_58_SEQ = {
     ];
     return seq[a.step % 3];
   },
-  advance(a) {
-    a.step = ((Number(a.step) || 0) + 1) % 3;
-  },
+  advance(a) { a.step = ((Number(a.step) || 0) + 1) % 3; },
 };
 
 const BOT_59_SEQ = {
@@ -844,13 +674,9 @@ const BOT_59_SEQ = {
     return map[a.step] || map.P1;
   },
   advance(a, result) {
-    if (a.step === 'P1') {
-      a.step = result === 'WIN' ? 'P2' : 'REC';
-    } else if (a.step === 'P2') {
-      a.step = result === 'WIN' ? 'P1' : 'REC';
-    } else if (a.step === 'REC') {
-      if (result === 'WIN') a.step = 'P1';
-    }
+    if (a.step === 'P1') a.step = result === 'WIN' ? 'P2' : 'REC';
+    else if (a.step === 'P2') a.step = result === 'WIN' ? 'P1' : 'REC';
+    else if (a.step === 'REC') { if (result === 'WIN') a.step = 'P1'; }
   },
 };
 
@@ -865,106 +691,57 @@ const BOT_60_SEQ = {
     return map[a.step] || map.S1;
   },
   advance(a, result) {
-    if (a.step === 'S1') {
-      a.step = result === 'WIN' ? 'S1' : 'S2';
-    } else if (a.step === 'S2') {
-      a.step = result === 'WIN' ? 'S1' : 'S3';
-    } else if (a.step === 'S3') {
-      a.step = 'S1';
-    }
+    if (a.step === 'S1') a.step = result === 'WIN' ? 'S1' : 'S2';
+    else if (a.step === 'S2') a.step = result === 'WIN' ? 'S1' : 'S3';
+    else if (a.step === 'S3') a.step = 'S1';
   },
 };
 
 const BOTS = {
-  adaptive_over_0: makeAdaptiveBot(
-    'adaptive_over_0', 'Adaptive OVER 0', 'OVER', 0,
-    'Adaptive Over 0. Watches runs of zero (the only losing digit for OVER 0). Enters when zero-streak hits the learned threshold. 90% theoretical win rate, very low payout. 1-tick expiry.'
-  ),
-  adaptive_over_1: makeAdaptiveBot(
-    'adaptive_over_1', 'Adaptive OVER 1', 'OVER', 1,
-    'Adaptive Over 1. Watches runs of digits ≤1. Enters when losing streak hits learned threshold. 80% theoretical win rate. 1-tick expiry.'
-  ),
-  adaptive_over_2: makeAdaptiveBot(
-    'adaptive_over_2', 'Adaptive OVER 2', 'OVER', 2,
-    'Adaptive Over 2. Watches runs of digits ≤2. Enters when losing streak hits learned threshold. 70% theoretical win rate. 1-tick expiry.'
-  ),
-  adaptive_over_3: makeAdaptiveBot(
-    'adaptive_over_3', 'Adaptive OVER 3', 'OVER', 3,
-    'Adaptive Over 3. Watches runs of digits ≤3. Enters when losing streak hits learned threshold. 60% theoretical win rate. 1-tick expiry.'
-  ),
-  adaptive_over_4: makeAdaptiveBot(
-    'adaptive_over_4', 'Adaptive OVER 4', 'OVER', 4,
-    'Adaptive Over 4. Watches runs of digits ≤4. Enters when losing streak hits learned threshold. 50% theoretical win rate, ~2× payout. 1-tick expiry.'
-  ),
-  adaptive_under_5: makeAdaptiveBot(
-    'adaptive_under_5', 'Adaptive UNDER 5', 'UNDER', 5,
-    'Adaptive Under 5. Watches runs of digits ≥5. Enters when losing streak hits learned threshold. 50% theoretical win rate, ~2× payout. 1-tick expiry.'
-  ),
-  adaptive_under_6: makeAdaptiveBot(
-    'adaptive_under_6', 'Adaptive UNDER 6', 'UNDER', 6,
-    'Adaptive Under 6. Watches runs of digits ≥6. Enters when losing streak hits learned threshold. 60% theoretical win rate. 1-tick expiry.'
-  ),
-  adaptive_under_7: makeAdaptiveBot(
-    'adaptive_under_7', 'Adaptive UNDER 7', 'UNDER', 7,
-    'Adaptive Under 7. Watches runs of digits ≥7. Enters when losing streak hits learned threshold. 70% theoretical win rate. 1-tick expiry.'
-  ),
-  adaptive_under_8: makeAdaptiveBot(
-    'adaptive_under_8', 'Adaptive UNDER 8', 'UNDER', 8,
-    'Adaptive Under 8. Watches runs of digits ≥8. Enters when losing streak hits learned threshold. 80% theoretical win rate. 1-tick expiry.'
-  ),
+  adaptive_over_0: makeAdaptiveBot('adaptive_over_0', 'Adaptive OVER 0', 'OVER', 0, 'Adaptive Over 0. Watches runs of zero. 90% theoretical win rate. 1-tick expiry.'),
+  adaptive_over_1: makeAdaptiveBot('adaptive_over_1', 'Adaptive OVER 1', 'OVER', 1, 'Adaptive Over 1. Watches runs of digits ≤1. 80% theoretical win rate. 1-tick expiry.'),
+  adaptive_over_2: makeAdaptiveBot('adaptive_over_2', 'Adaptive OVER 2', 'OVER', 2, 'Adaptive Over 2. Watches runs of digits ≤2. 70% theoretical win rate. 1-tick expiry.'),
+  adaptive_over_3: makeAdaptiveBot('adaptive_over_3', 'Adaptive OVER 3', 'OVER', 3, 'Adaptive Over 3. Watches runs of digits ≤3. 60% theoretical win rate. 1-tick expiry.'),
+  adaptive_over_4: makeAdaptiveBot('adaptive_over_4', 'Adaptive OVER 4', 'OVER', 4, 'Adaptive Over 4. Watches runs of digits ≤4. 50% theoretical win rate. 1-tick expiry.'),
+  adaptive_under_5: makeAdaptiveBot('adaptive_under_5', 'Adaptive UNDER 5', 'UNDER', 5, 'Adaptive Under 5. Watches runs of digits ≥5. 50% theoretical win rate. 1-tick expiry.'),
+  adaptive_under_6: makeAdaptiveBot('adaptive_under_6', 'Adaptive UNDER 6', 'UNDER', 6, 'Adaptive Under 6. Watches runs of digits ≥6. 60% theoretical win rate. 1-tick expiry.'),
+  adaptive_under_7: makeAdaptiveBot('adaptive_under_7', 'Adaptive UNDER 7', 'UNDER', 7, 'Adaptive Under 7. Watches runs of digits ≥7. 70% theoretical win rate. 1-tick expiry.'),
+  adaptive_under_8: makeAdaptiveBot('adaptive_under_8', 'Adaptive UNDER 8', 'UNDER', 8, 'Adaptive Under 8. Watches runs of digits ≥8. 80% theoretical win rate. 1-tick expiry.'),
 
   sequence_over3_under6_double: makeSequenceBot(
     'sequence_over3_under6_double',
     '58 · OVER 3 – UNDER 6 – UNDER 6 Double Trader',
-    'Fixed 3-trade sequence: OVER 3 → UNDER 6 → UNDER 6, looping forever. Outcomes ignored for sequence advancement. Stake escalates on losses via exact recovery math (see recoveryProfitBuffer). Toggle recoveryEscalationEnabled off to disable escalation. No shadow, no flip, no compound, no threshold-switch recovery. 1-tick expiry default.',
+    'Fixed 3-trade sequence: OVER 3 → UNDER 6 → UNDER 6. Outcomes ignored for advancement. Stake escalates on losses via exact recovery math (see recoveryProfitBuffer). Toggle recoveryEscalationEnabled off to disable escalation. 1-tick expiry default.',
     BOT_58_SEQ
   ),
   sequence_over1_under8_recover_over3: makeSequenceBot(
     'sequence_over1_under8_recover_over3',
     '59 · OVER 1 – UNDER 8 – Recover OVER 3 Trader',
-    'Alternates PRIMARY between OVER 1 and UNDER 8 on each win. Any primary loss triggers the OVER 3 recovery trade. Recovery win → back to OVER 1. Recovery loss → retry OVER 3 at a larger stake (exact recovery math, stacks across consecutive recovery losses). Toggle recoveryEscalationEnabled off to disable escalation. No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
+    'Alternates PRIMARY between OVER 1 and UNDER 8 on each win. Primary loss → OVER 3 recovery. Recovery win → OVER 1. Consecutive recovery losses compound the escalation (recovery stake stacks across each loss). Toggle recoveryEscalationEnabled off to disable escalation. 1-tick expiry default.',
     BOT_59_SEQ
   ),
   sequence_over2_over3_under6: makeSequenceBot(
     'sequence_over2_over3_under6',
     '60 · OVER 2 – OVER 3 – Switch to UNDER 6 Trader',
-    'Staged escalation bot. Starts OVER 2. Consecutive losses escalate: OVER 2 → OVER 3 → UNDER 6, with each stage using exact recovery stake math (stacks across consecutive losses). Any win resets to OVER 2 at base stake. UNDER 6 (final stage) resolves to OVER 2 regardless of outcome. Toggle recoveryEscalationEnabled off to disable escalation. No analysis, no adaptive logic, no shadow, no compound. 1-tick expiry default.',
+    'Staged escalation: OVER 2 → OVER 3 → UNDER 6 on consecutive losses. Any win → OVER 2. UNDER 6 resolves to OVER 2 regardless. Stake escalates via exact recovery math, stacking across consecutive losses. Toggle recoveryEscalationEnabled off to disable escalation. 1-tick expiry default.',
     BOT_60_SEQ
   ),
 };
 
 const RISK_DEFAULTS = {
-  botTakeProfit: 20,
-  botStopLoss: 10,
-  trailingDrawdownPct: 25,
-  stopAfterLosses: 3,
-  maxStake: 50,
-  minRiskReward: 0,
-  requireConsensus: false,
-  allowedRegimes: [],
-  allowedSessions: [],
-  flipEnabled: false,
-  flipBelowPct: 10,
-  flipMinTrades: 20,
-  flipStableTrades: 20,
-  shadowWinsRequired: 0,
-  shadowObservational: false,
-  shadowStake: 0.35,
+  botTakeProfit: 20, botStopLoss: 10, trailingDrawdownPct: 25, stopAfterLosses: 3, maxStake: 50,
+  minRiskReward: 0, requireConsensus: false, allowedRegimes: [], allowedSessions: [],
+  flipEnabled: false, flipBelowPct: 10, flipMinTrades: 20, flipStableTrades: 20,
+  shadowWinsRequired: 0, shadowObservational: false, shadowStake: 0.35,
 };
-
 for (const id in BOTS) {
   BOTS[id].defaultConfig = Object.assign({}, RISK_DEFAULTS, BOTS[id].defaultConfig);
 }
 
 const COMPOUND_DEFAULTS = {
-  compoundEnabled: false,
-  compoundMaxStake: 10,
-  compoundStartAfterWins: 0,
-  compoundGrowthRatePct: 25,
-  compoundStopAfterWins: 0,
-  compoundResetAfterWins: 0,
+  compoundEnabled: false, compoundMaxStake: 10, compoundStartAfterWins: 0,
+  compoundGrowthRatePct: 25, compoundStopAfterWins: 0, compoundResetAfterWins: 0,
 };
-
 for (const id in BOTS) {
   if (BOTS[id].assetClass === 'synthetic_binary') {
     BOTS[id].defaultConfig = Object.assign({}, COMPOUND_DEFAULTS, BOTS[id].defaultConfig);
@@ -972,15 +749,9 @@ for (const id in BOTS) {
 }
 
 const RECOVERY_DEFAULTS = {
-  recoveryEnabled: false,
-  recoveryMode: 'threshold_switch',
-  recoveryLossesThreshold: 2,
-  recoveryStake: 4,
-  recoveryBarrier: 4,
-  recoverySide: 'UNDER',
-  recoveryTrades: 1,
+  recoveryEnabled: false, recoveryMode: 'threshold_switch', recoveryLossesThreshold: 2,
+  recoveryStake: 4, recoveryBarrier: 4, recoverySide: 'UNDER', recoveryTrades: 1,
 };
-
 for (const id in BOTS) {
   const ac = BOTS[id].assetClass;
   if (ac === 'synthetic_digit' || ac === 'synthetic_binary') {
@@ -993,16 +764,7 @@ function listBots() { return Object.values(BOTS); }
 function listEnabledBots() { return Object.values(BOTS); }
 
 module.exports = {
-  BOTS,
-  RISK_DEFAULTS,
-  COMPOUND_DEFAULTS,
-  RECOVERY_DEFAULTS,
-  getBot,
-  listBots,
-  listEnabledBots,
-  normalizeSymbol,
-  roundPrice,
-  getPricePrecision,
-  getBarrierPrecision,
-  sanitizeDigitView,
+  BOTS, RISK_DEFAULTS, COMPOUND_DEFAULTS, RECOVERY_DEFAULTS,
+  getBot, listBots, listEnabledBots,
+  normalizeSymbol, roundPrice, getPricePrecision, getBarrierPrecision, sanitizeDigitView,
 };
