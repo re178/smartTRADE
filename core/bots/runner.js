@@ -574,6 +574,15 @@ class BotRunner extends EventEmitter {
     if (instance.compound && instance.compound.enabled) {
       return round2(instance.compound.currentStake);
     }
+    // [FIX-SEQUENCE-STAKE] Sequence bots compute their own dynamic stake
+    // inside evaluate() and set _dynamicStake: true on tradeParams to
+    // signal that config.stake should NOT override it. All old bots don't
+    // set this flag, so their behaviour is unchanged.
+    if (tradeParams && tradeParams._dynamicStake === true
+        && Number.isFinite(Number(tradeParams.stake))
+        && Number(tradeParams.stake) > 0) {
+      return round2(Number(tradeParams.stake));
+    }
     const configStake = instance.config.stake;
     const hasConfigStake =
       configStake != null && configStake !== '' &&
@@ -1150,14 +1159,6 @@ class BotRunner extends EventEmitter {
           } else if (tickAge > SLOW_FEED_WARN_MS) {
             instance.lastReason = `Slow feed (${Math.floor(tickAge / 1000)}s since last tick)`;
           }
-          // [FIX-NO-TICK-NOISE] — removed the final `else` that set
-          // `No new tick (Xms ago)` every cycle between ticks. R100 ticks
-          // every ~2s while the bot cycles every 1s, so that message fired
-          // roughly every other cycle with a slightly different ms value —
-          // producing UI spam that looks like an error. A fresh tick with an
-          // unchanged sampleSize is NORMAL polling behaviour, not an error.
-          // The stall (>30s) and slow-feed (>10s) branches above still fire
-          // correctly, so genuine feed problems are still surfaced.
           return;
         }
       }
@@ -1532,12 +1533,7 @@ class BotRunner extends EventEmitter {
 
       instance.stats.entries++;
 
-      // [FIX-SEQUENCE-EXACT-PAYOUT] Bridge realized payout into adaptive state
-      // so sequence bots can use the EXACT Deriv payout from the very first
-      // fire, instead of waiting for an observed win to calibrate it.
-      // Safe for all contract classes: only acts on DIGITOVER/DIGITUNDER,
-      // and only when result.raw.payout is present (which the Derivi buy
-      // response always includes for digit contracts).
+      // [FIX-SEQUENCE-EXACT-PAYOUT] Bridge realized payout into adaptive state.
       if (result && result.raw && result.raw.payout != null && instance._adaptiveState) {
         const ct = String(tradeParams.contractType || '');
         let key = null;
@@ -1550,9 +1546,11 @@ class BotRunner extends EventEmitter {
       }
 
       instance._lastEntryTime = Date.now();
+      // [FIX-SEQUENCE-STAKE] Show actual stake and bot reason on the card.
+      const _reasonTail = (reasons && reasons.length > 0) ? ` · ${reasons[0]}` : '';
       instance.lastReason = isShadowPhase
-        ? `SHADOW-PHASE TRADE PLACED ($${stakeCheck.stake})`
-        : 'TRADE PLACED (REAL)';
+        ? `SHADOW-PHASE TRADE PLACED ($${stakeCheck.stake})${_reasonTail}`
+        : `TRADE PLACED @ $${stakeCheck.stake} (REAL)${_reasonTail}`;
       instance._entryFailureBackoffUntil = 0;
       if (isShadowPhase) this._metrics.shadowPlaced++;
       this._invalidatePositions();
@@ -1610,8 +1608,6 @@ class BotRunner extends EventEmitter {
           instance.stats.entries++;
 
           // [FIX-SEQUENCE-EXACT-PAYOUT] Same bridge on the recovered path.
-          // Deri's portfolio response also carries payout on the raw object,
-          // so this fires whenever the recovered contract has it.
           if (recovered && recovered.raw && recovered.raw.payout != null && instance._adaptiveState) {
             const ct = String(tradeParams.contractType || '');
             let key = null;
@@ -1624,7 +1620,11 @@ class BotRunner extends EventEmitter {
           }
 
           instance._lastEntryTime = Date.now();
-          instance.lastReason = isShadowPhase ? 'SHADOW-PHASE TRADE PLACED (recovered)' : 'TRADE PLACED (recovered)';
+          // [FIX-SEQUENCE-STAKE] Same lastReason improvement on recovered path.
+          const _reasonTail2 = (reasons && reasons.length > 0) ? ` · ${reasons[0]}` : '';
+          instance.lastReason = isShadowPhase
+            ? `SHADOW-PHASE TRADE PLACED ($${stakeCheck.stake}, recovered)${_reasonTail2}`
+            : `TRADE PLACED @ $${stakeCheck.stake} (recovered)${_reasonTail2}`;
           instance._entryFailureBackoffUntil = 0;
           if (isShadowPhase) this._metrics.shadowPlaced++;
           this._invalidatePositions();
